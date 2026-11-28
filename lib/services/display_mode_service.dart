@@ -18,6 +18,7 @@ class DisplayModeService with WidgetsBindingObserver {
 
   bool _initialized = false;
   double _activeRefreshRate = 60.0;
+  DisplayMode? _cachedHighestMode;
   Timer? _keepAliveTimer;
   DateTime? _lastReassertTime;
 
@@ -47,14 +48,17 @@ class DisplayModeService with WidgetsBindingObserver {
   }
 
   /// Debounced re-assertion method safe to call on route changes, sheet dismissals, etc.
+  /// Deferred by 250ms so platform-channel IPC never steals frames during route transitions.
   void reassertHighRefreshRate() {
     final now = DateTime.now();
     if (_lastReassertTime != null &&
-        now.difference(_lastReassertTime!) < const Duration(milliseconds: 400)) {
+        now.difference(_lastReassertTime!) < const Duration(milliseconds: 800)) {
       return;
     }
     _lastReassertTime = now;
-    setHighestRefreshRate().catchError((_) {});
+    Future.delayed(const Duration(milliseconds: 250), () {
+      setHighestRefreshRate().catchError((_) {});
+    });
   }
 
   /// Queries all available display modes and locks the screen to the highest rate.
@@ -67,7 +71,12 @@ class DisplayModeService with WidgetsBindingObserver {
         await _nativeDisplayChannel.invokeMethod('setHighRefreshRate');
       } catch (_) {}
 
-      // 2. FlutterDisplayMode plugin (sets window.attributes.preferredDisplayModeId)
+      // 2. FlutterDisplayMode plugin (use cached highest mode to avoid querying all modes on every navigation)
+      if (_cachedHighestMode != null) {
+        await FlutterDisplayMode.setPreferredMode(_cachedHighestMode!);
+        return;
+      }
+
       final modes = await FlutterDisplayMode.supported;
       if (modes.isEmpty) {
         await FlutterDisplayMode.setHighRefreshRate();
@@ -82,6 +91,7 @@ class DisplayModeService with WidgetsBindingObserver {
       }
 
       if (highestMode != null) {
+        _cachedHighestMode = highestMode;
         await FlutterDisplayMode.setPreferredMode(highestMode);
         _activeRefreshRate = highestMode.refreshRate;
       } else {

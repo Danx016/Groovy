@@ -66,15 +66,22 @@ class _HomeScreenState extends State<HomeScreen> {
       final results = await Future.wait([...songFutures, albumsFuture]);
 
       if (!mounted) return;
+      final warmIds = <String>[];
       setState(() {
         for (int i = 0; i < _curatedDefs.length; i++) {
           final list = results[i] as List<Song>;
           if (list.isNotEmpty) {
             _curatedSections[_curatedDefs[i].title] = list;
+            for (final s in list.take(2)) {
+              warmIds.add(s.id);
+            }
           }
         }
         _featuredAlbums = results.last as List<Album>;
       });
+      if (warmIds.isNotEmpty) {
+        YtDlpService().prewarmCloudBatch(warmIds);
+      }
     } catch (_) {
     } finally {
       _loadingCurated = false;

@@ -1219,10 +1219,10 @@ class YtDlpService {
       // 0. FAST CLOUD RACE at t=0ms (118-300ms when cached on VPS, zero main-thread CPU)
       startCloudRace(completer);
 
-      // 1. FAST-PATH: Pure-Dart Innertube attempt (starts after 400ms only if Cloud hasn't answered,
-      // avoiding heavy youtube_explode_dart HTML/JS parsing on the main isolate during Cloud hits)
+      // 1. FALLBACK: Pure-Dart Innertube attempt (starts only after 2500ms if Cloud/yt-dlp haven't answered,
+      // so youtube_explode_dart never parses heavy HTML/JS on the main UI isolate during normal loads).
       unawaited(() async {
-        await Future.delayed(const Duration(milliseconds: 400));
+        await Future.delayed(const Duration(milliseconds: 2500));
         if (completer.isCompleted) return;
         try {
           final manifest = await _fallbackClient.videos.streamsClient
@@ -1351,9 +1351,9 @@ class YtDlpService {
       // 0. FAST CLOUD RACE at t=0ms (118-300ms when cached on VPS, zero main-thread CPU)
       startCloudRace(completer);
 
-      // 1. FAST-PATH: Pure-Dart Innertube attempt (starts after 400ms only if Cloud hasn't answered)
+      // 1. FALLBACK: Pure-Dart Innertube attempt (starts after 2500ms on Android, or 600ms on iOS where Chaquopy isn't available)
       unawaited(() async {
-        await Future.delayed(const Duration(milliseconds: 400));
+        await Future.delayed(Duration(milliseconds: Platform.isIOS ? 600 : 2500));
         if (completer.isCompleted) return;
         try {
           final manifest = await _fallbackClient.videos.streamsClient

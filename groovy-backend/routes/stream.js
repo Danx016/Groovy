@@ -191,88 +191,9 @@ async function resolveVideoId(songId, title, artist) {
 }
 
 /**
- * Ultra-fast (~150-300ms) direct Innertube player extraction in Node.js
- * Avoids spawning a Python yt-dlp subprocess for most requests.
- */
-async function extractViaInnertube(videoId) {
-  const iosUa = 'com.google.ios.youtube/19.29.1 (iPhone16,2; U; CPU iOS 17_5_1 like Mac OS X;)';
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 2200);
-  try {
-    const resp = await fetch('https://www.youtube.com/youtubei/v1/player?prettyPrint=false', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'User-Agent': iosUa,
-      },
-      body: JSON.stringify({
-        videoId,
-        context: {
-          client: {
-            clientName: 'IOS',
-            clientVersion: '19.29.1',
-            deviceMake: 'Apple',
-            deviceModel: 'iPhone16,2',
-            osName: 'iPhone',
-            osVersion: '17.5.1.21F90',
-            hl: 'es',
-            gl: 'US',
-          },
-        },
-        contentCheckOk: true,
-        racyCheckOk: true,
-      }),
-      signal: controller.signal,
-    });
-    if (!resp.ok) return null;
-    const json = await resp.json();
-    const formats = json?.streamingData?.adaptiveFormats;
-    if (!Array.isArray(formats) || formats.length === 0) return null;
-
-    let best = null;
-    let bestScore = -1;
-    for (const f of formats) {
-      const mime = String(f?.mimeType || '');
-      if (!mime.startsWith('audio/')) continue;
-      const url = String(f?.url || '');
-      if (!url) continue;
-      const bitrate = Number(f?.bitrate || 0);
-      // Prefer MP4/M4A (AAC) so it works natively on iOS AVPlayer, Android, and Desktop
-      const score = mime.includes('audio/mp4') ? bitrate + 500000 : bitrate;
-      if (score > bestScore) {
-        bestScore = score;
-        best = f;
-      }
-    }
-    if (!best) return null;
-    const mime = String(best.mimeType || '');
-    return {
-      videoId,
-      url: String(best.url),
-      headers: {
-        'User-Agent': iosUa,
-        'Origin': 'https://www.youtube.com',
-        'Referer': 'https://www.youtube.com/',
-      },
-      ext: mime.includes('audio/mp4') ? 'm4a' : 'webm',
-      title: json?.videoDetails?.title || '',
-      duration: Number(json?.videoDetails?.lengthSeconds || 0),
-    };
-  } catch (_) {
-    return null;
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
-/**
- * Extract audio stream info via Innertube fast-path first, falling back to yt-dlp
+ * Extract audio stream info via yt-dlp (fastest reliable path with cookies + deno solver)
  */
 async function extractFastOrYtDlp(videoId) {
-  const fast = await extractViaInnertube(videoId);
-  if (fast && fast.url) {
-    return fast;
-  }
   return extractStreamInfo(videoId);
 }
 
@@ -464,7 +385,7 @@ router.post('/prewarm', (req, res) => {
       const c = streamCache.get(id);
       return !c || Date.now() - c.ts >= STREAM_CACHE_TTL || isStreamUrlExpired(c.data?.url);
     });
-    const workers = Array.from({ length: Math.min(2, queue.length) }, async () => {
+    const workers = Array.from({ length: Math.min(3, queue.length) }, async () => {
       while (queue.length > 0) {
         const vid = queue.shift();
         if (!vid || inFlight.has(vid)) continue;

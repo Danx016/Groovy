@@ -69,7 +69,7 @@ class _LyricsLineWidgetState extends State<LyricsLineWidget> {
 
     // Fluid Apple Music style animation: smooth scale up on active line
     // and smooth opacity cross-fade between active and dimmed lines.
-    // Clean single raster layer inside ListView without per-line compositing layer thrashing.
+    // Isolate text rasterization in RepaintBoundary so GPU scales/fades at locked 120Hz.
     Widget content = AnimatedScale(
       scale: isCurrent ? 1.025 : 1.0,
       alignment: Alignment.centerLeft,
@@ -79,9 +79,11 @@ class _LyricsLineWidgetState extends State<LyricsLineWidget> {
         opacity: targetOpacity,
         duration: const Duration(milliseconds: 320),
         curve: Curves.easeOutCubic,
-        child: Text(
-          widget.line.text,
-          style: _lyricTextStyle,
+        child: RepaintBoundary(
+          child: Text(
+            widget.line.text,
+            style: _lyricTextStyle,
+          ),
         ),
       ),
     );
