@@ -214,7 +214,7 @@ class _SearchScreenState extends State<SearchScreen> {
           _searchResult = result;
           _isSearching = false;
         });
-        for (final s in result.songs.take(2)) {
+        for (final s in result.songs.take(5)) {
           if (!s.isLocal) {
             YtDlpService().warmUpStreamCache(s.id);
           }

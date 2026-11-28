@@ -315,12 +315,9 @@ class _AlbumScreenState extends State<AlbumScreen> {
           _isLoading = false;
         });
         _updateDownloadState();
-        if (songs.isNotEmpty && songs.first.isLocal != true) {
-          final firstSong = songs.first;
-          final cleanId = firstSong.id.replaceFirst('ytmusic://', '').replaceFirst('yt_', '').trim();
-          if (RegExp(r'^[a-zA-Z0-9_-]{11}$').hasMatch(cleanId)) {
-            YtDlpService().warmUpStreamCache(cleanId);
-          } else if (songs.any((s) => s.id.startsWith('dz_'))) {
+        if (songs.isNotEmpty) {
+          youtubeService.warmUpSongList(songs, count: 4);
+          if (songs.any((s) => s.id.startsWith('dz_'))) {
             _preWarmDeezerTracks(songs);
           }
         }

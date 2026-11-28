@@ -312,6 +312,27 @@ class YoutubeService {
 
   static final Map<String, String> _resolvedVideoIdCache = {};
 
+  /// Pre-resolves and warms up stream URLs for the first [count] non-local songs in a list
+  /// (Album, Playlist, Home) so tapping any track starts nearly instantaneously.
+  void warmUpSongList(Iterable<Song> songs, {int count = 4}) {
+    int warmed = 0;
+    for (final s in songs) {
+      if (warmed >= count) break;
+      if (s.isLocal) continue;
+      warmed++;
+      final cleanId = s.id.replaceFirst('ytmusic://', '').replaceFirst('yt_', '').trim();
+      if (RegExp(r'^[a-zA-Z0-9_-]{11}$').hasMatch(cleanId)) {
+        _ytdlp.warmUpStreamCache(cleanId);
+      } else {
+        unawaited(resolveVideoIdForSong(s).then((id) {
+          if (id.isNotEmpty && RegExp(r'^[a-zA-Z0-9_-]{11}$').hasMatch(id)) {
+            _ytdlp.warmUpStreamCache(id);
+          }
+        }).catchError((_) {}));
+      }
+    }
+  }
+
   /// Public helper to resolve a valid 11-char YouTube video ID for any track (including Deezer dz_...)
   Future<String> resolveVideoIdForSong(Song song) => _resolvePlayableVideoId(song);
 
@@ -354,9 +375,34 @@ class YoutubeService {
 
       final q = cleanArtist.isNotEmpty ? '$cleanTitle $cleanArtist' : cleanTitle;
       if (q.trim().isEmpty) return '';
+      bool isOriginalCandidate(Map<String, dynamic> item) {
+        final t = _normalize(item['title']?.toString() ?? '');
+        final a = _normalize(item['artist']?.toString() ?? '');
+        final origTitle = _normalize(song.title);
+        const blocked = [
+          'cover',
+          'karaoke',
+          'parodia',
+          'parody',
+          'instrumental',
+          '8d',
+          'slowed',
+          'nightcore',
+          'ai cover',
+          'ia cover',
+        ];
+        for (final b in blocked) {
+          if (!origTitle.contains(b) && (t.contains(b) || a.contains(b))) {
+            return false;
+          }
+        }
+        return true;
+      }
+
       final dual = await _ytdlp.searchDual(q, limit: 5);
       final musicList = dual['music'] ?? [];
       for (final item in musicList) {
+        if (!isOriginalCandidate(item)) continue;
         final id = (item['id'] as String? ?? '').replaceFirst('ytmusic://', '').replaceFirst('yt_', '');
         if (RegExp(r'^[a-zA-Z0-9_-]{11}$').hasMatch(id)) {
           cacheAndPersist(id);
@@ -365,6 +411,7 @@ class YoutubeService {
       }
       final ytList = dual['youtube'] ?? [];
       for (final item in ytList) {
+        if (!isOriginalCandidate(item)) continue;
         final id = (item['id'] as String? ?? '').replaceFirst('ytmusic://', '').replaceFirst('yt_', '');
         if (RegExp(r'^[a-zA-Z0-9_-]{11}$').hasMatch(id)) {
           cacheAndPersist(id);
@@ -429,8 +476,12 @@ class YoutubeService {
       );
     }
 
-    // 2. FAST PATH: Query Oracle Cloud Fast-Stream API FIRST with song ID / title / artist!
-    if (song.isLocal != true) {
+    // 2. FAST PATH: Only query Oracle Cloud directly with title/artist when song.id is NOT
+    // already an 11-char YouTube video ID (e.g. Deezer dz_...). For 11-char IDs,
+    // resolveStreamInfo() already races Cloud + FastDart in parallel without double-calling.
+    final rawCleanId = song.id.replaceFirst('ytmusic://', '').replaceFirst('yt_', '').trim();
+    final isDirectYtId = RegExp(r'^[a-zA-Z0-9_-]{11}$').hasMatch(rawCleanId);
+    if (song.isLocal != true && !isDirectYtId) {
       try {
         final cloudInfo = await _ytdlp.queryCloudStreamEndpoint(
           song.id,
@@ -974,15 +1025,63 @@ class YoutubeService {
     return s.replaceAll(RegExp(r'\s+'), ' ').trim();
   }
 
-  static String _songFingerprint(Song song) {
-    final cleanTitle = _normalize(
-      song.title
-          .replaceAll(RegExp(r'\((official|video|audio|lyrics|letra|videoclip|hd|4k)[^)]*\)', caseSensitive: false), '')
-          .replaceAll(RegExp(r'\[(official|video|audio|lyrics|letra|videoclip|hd|4k)[^\]]*\]', caseSensitive: false), '')
+  // Tracks IDs confirmed to come from official YouTube Music Innertube catalog
+  static final Set<String> _officialYtmIds = {};
+
+  static void _recordOfficialYtmIds(Iterable<Song> songs) {
+    if (_officialYtmIds.length > 2000) {
+      _officialYtmIds.clear();
+    }
+    for (final s in songs) {
+      if (s.id.isNotEmpty) _officialYtmIds.add(s.id);
+    }
+  }
+
+  static String _stripTitleTags(String title) {
+    return _normalize(
+      title
+          .replaceAll(RegExp(r'\((official|video|audio|lyrics|letra|videoclip|hd|4k|visualizer|en vivo|live)[^)]*\)', caseSensitive: false), '')
+          .replaceAll(RegExp(r'\[(official|video|audio|lyrics|letra|videoclip|hd|4k|visualizer|en vivo|live)[^\]]*\]', caseSensitive: false), '')
           .replaceAll(RegExp(r'(\bft\.?|\bfeat\.?).*$', caseSensitive: false), ''),
     );
+  }
+
+  static String _songFingerprint(Song song) {
+    final cleanTitle = _stripTitleTags(song.title);
     final cleanArtist = _normalize(song.artist ?? '');
     return '$cleanTitle::$cleanArtist';
+  }
+
+  /// Lightweight Damerau/Levenshtein distance check for typo-tolerant search scoring.
+  static bool _isFuzzyWordMatch(String queryWord, String targetWord) {
+    if (queryWord == targetWord) return true;
+    if (queryWord.length < 4 || targetWord.length < 4) return false;
+    if (targetWord.startsWith(queryWord) || queryWord.startsWith(targetWord)) return true;
+    final maxDist = queryWord.length >= 7 ? 2 : 1;
+    if ((queryWord.length - targetWord.length).abs() > maxDist) return false;
+
+    final m = queryWord.length;
+    final n = targetWord.length;
+    var prev = List<int>.generate(n + 1, (j) => j);
+    var curr = List<int>.filled(n + 1, 0);
+    for (int i = 1; i <= m; i++) {
+      curr[0] = i;
+      int rowMin = curr[0];
+      for (int j = 1; j <= n; j++) {
+        final cost = queryWord.codeUnitAt(i - 1) == targetWord.codeUnitAt(j - 1) ? 0 : 1;
+        final del = prev[j] + 1;
+        final ins = curr[j - 1] + 1;
+        final sub = prev[j - 1] + cost;
+        final val = del < ins ? (del < sub ? del : sub) : (ins < sub ? ins : sub);
+        curr[j] = val;
+        if (val < rowMin) rowMin = val;
+      }
+      if (rowMin > maxDist) return false;
+      final tmp = prev;
+      prev = curr;
+      curr = tmp;
+    }
+    return prev[n] <= maxDist;
   }
 
   static const Map<String, List<String>> genreSynonyms = {
@@ -1069,12 +1168,25 @@ class YoutubeService {
     if (qClean.isEmpty) return 0;
 
     final titleClean = _normalize(song.title);
+    final titleCore = _stripTitleTags(song.title);
     final artistClean = _normalize(song.artist ?? '');
     final albumClean = _normalize(song.album ?? '');
     final genreClean = _normalize(song.genre ?? '');
     final combinedClean = '$titleClean $artistClean';
+    final combinedWords = combinedClean.split(' ').where((w) => w.length > 1).toList();
 
-    final qWords = qClean.split(' ').where((w) => w.length > 1).toList();
+    const stopWords = {'de', 'del', 'la', 'el', 'los', 'las', 'by', 'cancion', 'tema', 'musica', 'song', 'music'};
+    final qWordsAll = qClean.split(' ').where((w) => w.length > 1).toList();
+    final qIntentWords = qWordsAll.where((w) => !stopWords.contains(w)).toList();
+    final qWords = qIntentWords.isNotEmpty ? qIntentWords : qWordsAll;
+    final qIntentClean = qWords.join(' ');
+
+    final bool isOfficialYtm = _officialYtmIds.contains(song.id) || song.isLocal;
+
+    // 0. FUENTE OFICIAL: Canción del catálogo oficial de YouTube Music (o biblioteca local)
+    if (isOfficialYtm) {
+      score += 750;
+    }
 
     // 1. GÉNERO MUSICAL: Detectar y relacionar el género buscado
     final detectedGenre = detectGenreInQuery(query);
@@ -1095,28 +1207,28 @@ class YoutubeService {
 
     // 2. CANTANTE / ARTISTA: Relacionar y priorizar si el usuario busca por nombre de cantante
     if (artistClean.isNotEmpty) {
-      if (artistClean == qClean) {
+      if (artistClean == qClean || artistClean == qIntentClean) {
         score += 550; // La búsqueda es exactamente este cantante
-      } else if (qClean.contains(artistClean) && artistClean.length >= 3) {
+      } else if ((qClean.contains(artistClean) || qIntentClean.contains(artistClean)) && artistClean.length >= 3) {
         score += 450; // La búsqueda incluye a este cantante
 
         // Cross-match: ¿El resto de la búsqueda coincide con el nombre de la canción?
-        final remainder = _normalize(qClean.replaceAll(artistClean, ''));
+        final remainder = _normalize(qIntentClean.replaceAll(artistClean, ''));
         if (remainder.isNotEmpty) {
-          if (titleClean == remainder) {
+          if (titleCore == remainder || titleClean == remainder) {
             score += 650; // COINCIDENCIA PERFECTA: Cantante + Canción (ej. "feid luna" -> Luna de Feid)
-          } else if (titleClean.startsWith(remainder) || remainder.startsWith(titleClean)) {
+          } else if (titleCore.startsWith(remainder) || remainder.startsWith(titleCore)) {
             score += 450;
-          } else if (titleClean.contains(remainder)) {
+          } else if (titleCore.contains(remainder) || titleClean.contains(remainder)) {
             score += 300;
           }
         }
-      } else if (artistClean.contains(qClean) && qClean.length >= 3) {
+      } else if (artistClean.contains(qIntentClean) && qIntentClean.length >= 3) {
         score += 380;
       } else {
         // Coincidencia por palabras del artista
         final aWords = artistClean.split(' ').where((w) => w.length > 2).toList();
-        if (aWords.isNotEmpty && aWords.every((w) => qClean.contains(w))) {
+        if (aWords.isNotEmpty && aWords.every((w) => qIntentClean.contains(w))) {
           score += 340;
         }
       }
@@ -1124,36 +1236,38 @@ class YoutubeService {
 
     // 3. ÁLBUM: Relacionar canciones que pertenecen al álbum buscado
     if (albumClean.isNotEmpty && albumClean != 'album' && albumClean != 'álbum' && albumClean != 'single') {
-      if (albumClean == qClean) {
+      if (albumClean == qClean || albumClean == qIntentClean) {
         score += 460; // Canción que pertenece exactamente al álbum buscado (ej. "Un Verano Sin Ti")
-      } else if (qClean.contains(albumClean) && albumClean.length >= 4) {
+      } else if (qIntentClean.contains(albumClean) && albumClean.length >= 4) {
         score += 360;
-      } else if (albumClean.contains(qClean) && qClean.length >= 4) {
+      } else if (albumClean.contains(qIntentClean) && qIntentClean.length >= 4) {
         score += 260;
       }
     }
 
     // 4. NOMBRE DE CANCIÓN
-    if (titleClean == qClean) {
+    if (titleCore == qClean || titleCore == qIntentClean || titleClean == qClean) {
       score += 520; // Búsqueda exacta del título de la canción
-    } else if (titleClean.startsWith(qClean)) {
+    } else if (titleCore.startsWith(qIntentClean) || titleClean.startsWith(qClean)) {
       score += 340;
-    } else if (qClean.startsWith(titleClean) && titleClean.length >= 3) {
+    } else if (qIntentClean.startsWith(titleCore) && titleCore.length >= 3) {
       score += 280;
-    } else if (titleClean.contains(qClean)) {
+    } else if (titleCore.contains(qIntentClean) || titleClean.contains(qClean)) {
       score += 220;
     }
 
-    // 5. Coincidencia token por token en Title + Artist + Album
+    // 5. Coincidencia token por token (con tolerancia a errores de tipeo) en Title + Artist + Album
     if (qWords.isNotEmpty) {
-      int matchedTokens = 0;
+      double matchedTokens = 0;
       for (final w in qWords) {
         if (combinedClean.contains(w) || albumClean.contains(w) || genreClean.contains(w)) {
-          matchedTokens++;
+          matchedTokens += 1.0;
+        } else if (combinedWords.any((cw) => _isFuzzyWordMatch(w, cw))) {
+          matchedTokens += 0.85;
         }
       }
       final ratio = matchedTokens / qWords.length;
-      if (ratio == 1.0) {
+      if (ratio >= 0.95) {
         score += 320;
       } else if (ratio >= 0.65) {
         score += 170;
@@ -1162,7 +1276,7 @@ class YoutubeService {
 
     // 6. Bonus por ranking original de streaming / popularidad
     if (originalIndex >= 0 && originalIndex < 30) {
-      score += (30 - originalIndex) * 3;
+      score += (30 - originalIndex) * 4;
     }
 
     // 7. CANCIÓN ORIGINAL: Canal oficial de artista / Audio oficial / Topic / Álbum de estudio
@@ -1179,7 +1293,12 @@ class YoutubeService {
         titleClean.contains('video oficial') ||
         titleClean.contains('official music video');
     if (hasOfficialTag) {
-      score += 350;
+      if (isOfficialYtm || isTopicOrOfficialArtist) {
+        score += 250;
+      } else {
+        // Canales de resubidas falsas suelen poner "(Official Audio)" en el título
+        score -= 150;
+      }
     }
 
     // Álbum de estudio oficial
@@ -1293,7 +1412,7 @@ class YoutubeService {
       }
     }
 
-    // E. Videos con letra de fans (suelen tener audio degradado o voces intercaladas)
+    // E. Videos con letra de fans o canales de resubidas falsas (suelen tener audio degradado o no ser originales)
     const lyricPenalties = [
       'video con letra',
       'con letra',
@@ -1303,11 +1422,34 @@ class YoutubeService {
       'subtitulada',
       'sub español',
       'sub espanol',
+      'ai cover',
+      'ia cover',
+      'fan made',
+      'full album',
     ];
     for (final p in lyricPenalties) {
       if (!qClean.contains(p)) {
-        if (titleClean.contains(p)) score -= 350;
-        if (artistClean.contains(p)) score -= 350;
+        if (titleClean.contains(p)) score -= 450;
+        if (artistClean.contains(p)) score -= 450;
+      }
+    }
+
+    // F. Canales genéricos de YouTube que resuben canciones (si no es pista oficial de YTM)
+    if (!isOfficialYtm && !isTopicOrOfficialArtist) {
+      const fakeChannelPenalties = [
+        'letra',
+        'letras',
+        'lyrics',
+        'channel',
+        'music tv',
+        'top hits',
+        'exitos',
+        'musica',
+      ];
+      for (final p in fakeChannelPenalties) {
+        if (!qClean.contains(p) && artistClean.contains(p)) {
+          score -= 400;
+        }
       }
     }
 
@@ -1353,6 +1495,7 @@ class YoutubeService {
 
       final musicSongs = (dualResults['music'] ?? []).map(_mapDictToSong).toList();
       final youtubeVideos = (dualResults['youtube'] ?? []).map(_mapDictToSong).toList();
+      _recordOfficialYtmIds(musicSongs);
 
       // 2. Query local matching songs
       final localSongs = await _db.searchSongs(query, limit: songCount);
@@ -1361,12 +1504,15 @@ class YoutubeService {
       final candidateSongs = <Song>[];
       final seenIds = <String>{};
       final seenFingerprints = <String>{};
+      final seenTitleKeys = <String>{};
 
       // Local matches added first to check
       for (final ls in localSongs) {
         if (seenIds.add(ls.id)) {
           final fp = _songFingerprint(ls);
           if (fp.isNotEmpty) seenFingerprints.add(fp);
+          final tk = _stripTitleTags(ls.title);
+          if (tk.isNotEmpty) seenTitleKeys.add(tk);
           candidateSongs.add(ls);
         }
       }
@@ -1375,15 +1521,24 @@ class YoutubeService {
       for (final s in musicSongs) {
         final fp = _songFingerprint(s);
         if (seenIds.add(s.id) && (fp.isEmpty || seenFingerprints.add(fp))) {
+          final tk = _stripTitleTags(s.title);
+          if (tk.isNotEmpty) seenTitleKeys.add(tk);
           candidateSongs.add(s);
         }
       }
 
-      // Add general YouTube video results only if they are not already covered by an official track
-      for (final s in youtubeVideos) {
-        final fp = _songFingerprint(s);
-        if (seenIds.add(s.id) && (fp.isEmpty || seenFingerprints.add(fp))) {
-          candidateSongs.add(s);
+      // Only fall back to general YouTube video results when official YouTube Music
+      // returned very few tracks (< 8), and deduplicate by title key as well so
+      // random reupload channels don't slip through with a different channel name.
+      if (musicSongs.length < 8) {
+        for (final s in youtubeVideos) {
+          final fp = _songFingerprint(s);
+          final tk = _stripTitleTags(s.title);
+          if (tk.isNotEmpty && seenTitleKeys.contains(tk)) continue;
+          if (seenIds.add(s.id) && (fp.isEmpty || seenFingerprints.add(fp))) {
+            if (tk.isNotEmpty) seenTitleKeys.add(tk);
+            candidateSongs.add(s);
+          }
         }
       }
 
@@ -1426,8 +1581,9 @@ class YoutubeService {
         }
       }
 
-      // 5. Supplement with any additional unique artists and albums from candidate song metadata
-      for (final s in candidateSongs) {
+      // 5. Supplement with any additional unique artists and albums ONLY from local & official YouTube Music songs
+      // (never from general YouTube video uploads, which pollute Artists with channel names).
+      for (final s in [...localSongs, ...musicSongs]) {
         final artistName = s.artist?.trim();
         if (artistName != null &&
             artistName.isNotEmpty &&

@@ -117,7 +117,7 @@ class YtDlpService {
         return nonMobileStreams.withHighestBitrate();
       }
     }
-    if (!kIsWeb && (Platform.isWindows || Platform.isLinux)) {
+    if (!kIsWeb && (Platform.isWindows || Platform.isLinux || Platform.isIOS)) {
       final mp4Streams = audioStreams.where((s) =>
           s.container.name.toLowerCase() == 'mp4' ||
           s.container.name.toLowerCase() == 'm4a');
@@ -144,7 +144,7 @@ class YtDlpService {
     final cleanId = songId.replaceFirst('ytmusic://', '').replaceFirst('yt_', '');
     if (!RegExp(r'^[a-zA-Z0-9_-]{11}$').hasMatch(cleanId)) return;
     if (_streamInfoCache.containsKey(cleanId)) return;
-    if (_inFlightResolutions.length >= 2) return; // Prevent spawning multiple heavy background subprocesses
+    if (_inFlightResolutions.length >= 4) return; // Cap concurrent background resolutions
     unawaited(resolveStreamInfo(cleanId).catchError((_) => YtStreamInfo(url: '', headers: {})));
   }
 
@@ -1129,13 +1129,14 @@ class YtDlpService {
   }
 
   static final HttpClient _cloudStreamClient = HttpClient()
-    ..connectionTimeout = const Duration(milliseconds: 8000)
+    ..connectionTimeout = const Duration(milliseconds: 2000)
     ..idleTimeout = const Duration(seconds: 30)
     ..maxConnectionsPerHost = 16
     ..badCertificateCallback = ((cert, host, port) => true);
 
   /// Queries the high-speed Oracle Cloud Fast-Stream endpoint (delosmontesdemaria.dev)
   /// which has a shared in-memory cache and cookies to return streams in < 400ms.
+  /// Uses a short 2.5s timeout so a slow/unreachable server never stalls playback.
   Future<YtStreamInfo?> queryCloudStreamEndpoint(String cleanId, {String? title, String? artist}) async {
     try {
       final queryParams = <String, String>{'id': cleanId};
@@ -1145,8 +1146,8 @@ class YtDlpService {
       final uri = Uri.parse('https://delosmontesdemaria.dev/groovy/api/stream/resolve')
           .replace(queryParameters: queryParams);
 
-      final req = await _cloudStreamClient.getUrl(uri).timeout(const Duration(milliseconds: 9000));
-      final resp = await req.close().timeout(const Duration(milliseconds: 9000));
+      final req = await _cloudStreamClient.getUrl(uri).timeout(const Duration(milliseconds: 2200));
+      final resp = await req.close().timeout(const Duration(milliseconds: 2500));
       if (resp.statusCode == 200) {
         final body = await resp.transform(utf8.decoder).join();
         final json = jsonDecode(body) as Map<String, dynamic>;
@@ -1167,21 +1168,122 @@ class YtDlpService {
     return null;
   }
 
-  Future<YtStreamInfo> _doResolveStreamInfo(String cleanId) async {
-    // 0. FAST CLOUD ENDPOINT: Query Oracle Cloud Fast-Stream API first (< 400ms)
+  /// Direct ~200ms Innertube `/youtubei/v1/player` call using keep-alive HTTP client.
+  /// Bypasses webpage/config fetches when a direct un-ciphered audio URL is returned.
+  Future<YtStreamInfo?> _resolveDirectInnertubePlayer(String cleanId, {bool preferMp4 = false}) async {
     try {
-      final cloudInfo = await queryCloudStreamEndpoint(cleanId);
-      if (cloudInfo != null && cloudInfo.url.isNotEmpty) {
-        _streamInfoCache[cleanId] = cloudInfo;
-        _streamCacheTime[cleanId] = DateTime.now();
-        debugPrint('[yt-dlp] ⚡ Resolved $cleanId via Oracle Cloud Fast-Stream API!');
-        return cloudInfo;
+      const iosUa = 'com.google.ios.youtube/19.29.1 (iPhone16,2; U; CPU iOS 17_5_1 like Mac OS X;)';
+      final req = await _innertubeHttpClient
+          .postUrl(Uri.parse('https://www.youtube.com/youtubei/v1/player?prettyPrint=false'))
+          .timeout(const Duration(milliseconds: 2500));
+      req.headers.set('Content-Type', 'application/json');
+      req.headers.set('User-Agent', iosUa);
+      req.write(jsonEncode({
+        'videoId': cleanId,
+        'context': {
+          'client': {
+            'clientName': 'IOS',
+            'clientVersion': '19.29.1',
+            'deviceMake': 'Apple',
+            'deviceModel': 'iPhone16,2',
+            'osName': 'iPhone',
+            'osVersion': '17.5.1.21F90',
+            'hl': 'es',
+            'gl': 'US',
+          }
+        },
+        'contentCheckOk': true,
+        'racyCheckOk': true,
+      }));
+
+      final resp = await req.close().timeout(const Duration(milliseconds: 2500));
+      if (resp.statusCode != 200) {
+        await resp.drain<void>();
+        return null;
       }
-    } catch (_) {}
+      final body = await resp.transform(utf8.decoder).join();
+      final json = jsonDecode(body) as Map<String, dynamic>;
+      final formats = json['streamingData']?['adaptiveFormats'] as List<dynamic>?;
+      if (formats == null || formats.isEmpty) return null;
+
+      Map<String, dynamic>? bestFormat;
+      int bestBitrate = -1;
+      for (final f in formats) {
+        if (f is! Map<String, dynamic>) continue;
+        final mime = f['mimeType']?.toString() ?? '';
+        if (!mime.startsWith('audio/')) continue;
+        final url = f['url']?.toString() ?? '';
+        if (url.isEmpty) continue;
+        final bitrate = (f['bitrate'] is num) ? (f['bitrate'] as num).toInt() : 0;
+        final isMp4 = mime.contains('audio/mp4');
+        final effectiveScore = (preferMp4 && isMp4) ? bitrate + 500000 : bitrate;
+        if (effectiveScore > bestBitrate) {
+          bestBitrate = effectiveScore;
+          bestFormat = f;
+        }
+      }
+
+      if (bestFormat == null) return null;
+      final url = bestFormat['url'].toString();
+      final mime = bestFormat['mimeType']?.toString() ?? '';
+      final ext = mime.contains('audio/mp4') ? 'm4a' : 'webm';
+      return YtStreamInfo(
+        url: url,
+        headers: {
+          'User-Agent': iosUa,
+          'Origin': 'https://www.youtube.com',
+          'Referer': 'https://www.youtube.com/',
+        },
+        ext: ext,
+      );
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<YtStreamInfo> _doResolveStreamInfo(String cleanId) async {
+    // Helper to race Oracle Cloud Fast-Stream API in parallel with local FastDart
+    void startCloudRace(Completer<YtStreamInfo> completer) {
+      unawaited(() async {
+        try {
+          final cloudInfo = await queryCloudStreamEndpoint(cleanId);
+          if (cloudInfo != null && cloudInfo.url.isNotEmpty && !completer.isCompleted) {
+            // iOS AVPlayer cannot natively play WebM/Opus; skip webm cloud URLs on iOS so AAC/M4A wins.
+            if (!kIsWeb && Platform.isIOS) {
+              final isWebm = cloudInfo.ext.toLowerCase() == 'webm' ||
+                  cloudInfo.url.contains('mime=audio%2Fwebm');
+              if (isWebm) return;
+            }
+            _streamInfoCache[cleanId] = cloudInfo;
+            _streamCacheTime[cleanId] = DateTime.now();
+            debugPrint('[yt-dlp] ⚡ Resolved $cleanId via Oracle Cloud Fast-Stream API!');
+            completer.complete(cloudInfo);
+          }
+        } catch (_) {}
+      }());
+    }
+
+    // Helper to race direct ~200ms Innertube player API in parallel
+    void startDirectInnertubeRace(Completer<YtStreamInfo> completer, {bool preferMp4 = false}) {
+      unawaited(() async {
+        final info = await _resolveDirectInnertubePlayer(cleanId, preferMp4: preferMp4);
+        if (info != null && info.url.isNotEmpty && !completer.isCompleted) {
+          _streamInfoCache[cleanId] = info;
+          _streamCacheTime[cleanId] = DateTime.now();
+          debugPrint('[yt-dlp] ⚡ Resolved $cleanId via Direct Innertube Player (~200ms)');
+          completer.complete(info);
+        }
+      }());
+    }
 
     // ── DESKTOP (Windows / macOS / Linux) ──────────────────────────────────
     if (!kIsWeb && (Platform.isWindows || Platform.isLinux || Platform.isMacOS)) {
       final completer = Completer<YtStreamInfo>();
+
+      // 0. FAST CLOUD RACE in parallel (zero sequential blocking!)
+      // Note: Do NOT race iOS Innertube on Desktop because libmpv streams via AudioSource.uri
+      // without custom User-Agent headers, and c=IOS URLs can 403 without the iOS UA.
+      startCloudRace(completer);
 
       // 1. FAST-PATH: Pure-Dart Innertube attempt (Android & iOS clients) - 3500ms fast race
       unawaited(() async {
@@ -1224,9 +1326,9 @@ class YtDlpService {
         } catch (_) {}
       }());
 
-      // 2. SUBPROCESS PATH: yt-dlp binary (runs only if fast-path hasn't completed within 1500ms)
+      // 2. SUBPROCESS PATH: yt-dlp binary (starts after 800ms if Cloud/FastDart haven't finished)
       unawaited(() async {
-        await Future.delayed(const Duration(milliseconds: 1500));
+        await Future.delayed(const Duration(milliseconds: 800));
         if (completer.isCompleted) return;
         final targetUrl = cleanId.startsWith('http') ? cleanId : 'https://www.youtube.com/watch?v=$cleanId';
         try {
@@ -1306,9 +1408,13 @@ class YtDlpService {
       return completer.future;
     }
 
-    // ── ANDROID: FastDart + Chaquopy in PARALLEL RACE (Zero dead wait!) ───
-    if (!kIsWeb && Platform.isAndroid) {
+    // ── MOBILE (Android & iOS): Cloud + Direct Innertube + FastDart (+ Chaquopy on Android) ───
+    if (!kIsWeb && (Platform.isAndroid || Platform.isIOS)) {
       final completer = Completer<YtStreamInfo>();
+
+      // 0. FAST CLOUD + DIRECT INNERTUBE RACE in parallel
+      startCloudRace(completer);
+      startDirectInnertubeRace(completer, preferMp4: Platform.isIOS);
 
       // 1. FAST-PATH: Pure-Dart Innertube attempt (3500ms timeout)
       unawaited(() async {
@@ -1343,7 +1449,7 @@ class YtDlpService {
               );
               _streamInfoCache[cleanId] = info;
               _streamCacheTime[cleanId] = DateTime.now();
-              debugPrint('[yt-dlp/Android] ⚡ Resolved $cleanId via FastDart');
+              debugPrint('[yt-dlp/Mobile] ⚡ Resolved $cleanId via FastDart');
               completer.complete(info);
               return;
             }
@@ -1351,30 +1457,32 @@ class YtDlpService {
         } catch (_) {}
       }());
 
-      // 2. CHAQUOPY PYTHON: starts only if fast-path hasn't completed within 1200ms
+      // 2. FALLBACK (Chaquopy on Android after 800ms, or secondary FastDart on iOS/Android)
       unawaited(() async {
-        await Future.delayed(const Duration(milliseconds: 1200));
+        await Future.delayed(const Duration(milliseconds: 800));
         if (completer.isCompleted) return;
-        try {
-          final jsonStr = await _androidChannel
-              .invokeMethod<String>('getStreamUrl', {'videoId': cleanId})
-              .timeout(const Duration(seconds: 8));
-          if (jsonStr != null && jsonStr.isNotEmpty && !completer.isCompleted) {
-            final data = jsonDecode(jsonStr) as Map<String, dynamic>;
-            final url = data['url'] as String? ?? '';
-            if (url.isNotEmpty && url.startsWith('http')) {
-              final rawHeaders = (data['headers'] ?? data['http_headers']) as Map<String, dynamic>? ?? {};
-              final headers = rawHeaders.map((k, v) => MapEntry(k.toString(), v.toString()));
-              final ext = data['ext'] as String? ?? 'mp4';
-              final info = YtStreamInfo(url: url, headers: headers, ext: ext);
-              _streamInfoCache[cleanId] = info;
-              _streamCacheTime[cleanId] = DateTime.now();
-              debugPrint('[yt-dlp/Android Python] ✅ Resolved $cleanId via Chaquopy');
-              completer.complete(info);
-              return;
+        if (Platform.isAndroid) {
+          try {
+            final jsonStr = await _androidChannel
+                .invokeMethod<String>('getStreamUrl', {'videoId': cleanId})
+                .timeout(const Duration(seconds: 8));
+            if (jsonStr != null && jsonStr.isNotEmpty && !completer.isCompleted) {
+              final data = jsonDecode(jsonStr) as Map<String, dynamic>;
+              final url = data['url'] as String? ?? '';
+              if (url.isNotEmpty && url.startsWith('http')) {
+                final rawHeaders = (data['headers'] ?? data['http_headers']) as Map<String, dynamic>? ?? {};
+                final headers = rawHeaders.map((k, v) => MapEntry(k.toString(), v.toString()));
+                final ext = data['ext'] as String? ?? 'mp4';
+                final info = YtStreamInfo(url: url, headers: headers, ext: ext);
+                _streamInfoCache[cleanId] = info;
+                _streamCacheTime[cleanId] = DateTime.now();
+                debugPrint('[yt-dlp/Android Python] ✅ Resolved $cleanId via Chaquopy');
+                completer.complete(info);
+                return;
+              }
             }
-          }
-        } catch (_) {}
+          } catch (_) {}
+        }
 
         if (!completer.isCompleted) {
           try {

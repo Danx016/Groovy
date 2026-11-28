@@ -5,6 +5,19 @@ All notable changes to Groovy will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.2.5] - 2026-11-28
+
+### Added & Optimized
+- **Carga de Música Ultra Rápida**:
+  - Resolución paralela de streams (Oracle Cloud + Direct Innertube Player + FastDart) sin bloqueos secuenciales de 9 s.
+  - Pre-calentamiento automático en Buscador (top 5), Álbumes y Playlists (top 4), además de resolución en segundo plano de pistas Deezer (`dz_...`).
+  - Backend (`groovy-backend/routes/stream.js`) optimizado con extracción directa por Innertube (~150–300 ms), caché LRU acotado y validación de expiración.
+- **Buscador Inteligente y Canciones Originales**:
+  - Prioridad al catálogo oficial de YouTube Music, filtros anti-resubidas/covers/karaoke/AI covers y coincidencia aproximada tolerante a errores de escritura.
+- **Reproducción Fluida y Consistente (Windows, Android e iOS)**:
+  - Historial bidireccional en modo aleatorio (`_shuffleForwardHistory`) y sincronización de IDs para mantener exactamente la misma selección al atrasar y adelantar.
+  - Adelanto/atraso rápido con debounce de 120 ms, auto-recuperación si el motor queda en `idle`, y soporte completo M4A/AAC para iPhone (`AVPlayer`).
+
 ## [2.2.4] - 2026-11-22
 
 ### Fixed & Optimized

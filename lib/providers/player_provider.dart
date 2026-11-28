@@ -64,6 +64,17 @@ class PlayerProvider extends ChangeNotifier with WidgetsBindingObserver {
   bool _shuffleEnabled = false;
   bool _gaplessEnabled = true;
   final List<String> _shuffleHistory = [];
+  final List<String> _shuffleForwardHistory = [];
+
+  void _replaceIdInShuffleHistory(String oldId, String newId) {
+    if (oldId.isEmpty || newId.isEmpty || oldId == newId) return;
+    for (int i = 0; i < _shuffleHistory.length; i++) {
+      if (_shuffleHistory[i] == oldId) _shuffleHistory[i] = newId;
+    }
+    for (int i = 0; i < _shuffleForwardHistory.length; i++) {
+      if (_shuffleForwardHistory[i] == oldId) _shuffleForwardHistory[i] = newId;
+    }
+  }
   List<Song> _playbackHistory = [];
   RepeatMode _repeatMode = RepeatMode.off;
   Duration _position = Duration.zero;
@@ -121,7 +132,7 @@ class PlayerProvider extends ChangeNotifier with WidgetsBindingObserver {
   String? _lastCompletedSongId;
   DateTime? _lastManualSkipTime;
   DateTime? _lastPreviousPressTime;
-  static const Duration _skipDebounceDuration = Duration(milliseconds: 180);
+  static const Duration _skipDebounceDuration = Duration(milliseconds: 120);
 
   /// Last playback error message, set when a song fails to load after all retries.
   /// Cleared automatically when a new song starts successfully.
@@ -1492,7 +1503,7 @@ class PlayerProvider extends ChangeNotifier with WidgetsBindingObserver {
     _lastPolledPosition = null;
     Duration? lastSystemUpdate;
     _windowsPositionTimer = Timer.periodic(
-      const Duration(milliseconds: 50),
+      const Duration(milliseconds: 200),
       (_) {
         if (!_isPlaying || _isRenderingRemotely) {
           _windowsPositionTimer?.cancel();
@@ -1648,6 +1659,7 @@ class PlayerProvider extends ChangeNotifier with WidgetsBindingObserver {
               if (qIdx != -1) {
                 _queue[qIdx] = updated;
               }
+              _replaceIdInShuffleHistory(nextSong.id, videoId);
             }
           }
           if (RegExp(r'^[a-zA-Z0-9_-]{11}$').hasMatch(videoId)) {
@@ -2567,6 +2579,7 @@ class PlayerProvider extends ChangeNotifier with WidgetsBindingObserver {
     int? startIndex,
     Duration? initialPosition,
     bool forcePlay = false,
+    bool isRetry = false,
   }) async {
     final currentGen = ++_playGeneration;
     final playStartTime = DateTime.now();
@@ -2672,11 +2685,13 @@ class PlayerProvider extends ChangeNotifier with WidgetsBindingObserver {
       _currentIndex = startIndex ?? playlist.indexWhere((s) => s.id == song.id);
       if (_currentIndex == -1) _currentIndex = 0;
       _shuffleHistory.clear();
+      _shuffleForwardHistory.clear();
       _preResolveUpcomingQueue();
     } else if (_queue.isEmpty || !_queue.any((s) => s.id == song.id)) {
       _queue = [song];
       _currentIndex = 0;
       _shuffleHistory.clear();
+      _shuffleForwardHistory.clear();
     } else {
       _currentIndex = startIndex ?? _queue.indexWhere((s) => s.id == song.id);
     }
@@ -2702,8 +2717,10 @@ class PlayerProvider extends ChangeNotifier with WidgetsBindingObserver {
     _lastPlaybackError = null; // clear previous error on new play attempt
     _lastUserPauseTime = null; // clear pause intent on new song play
     _consecutiveAutoSkipFailures = 0; // reset consecutive failure counter on manual track play
-    _hasRetriedCurrentPlay = false;
     _lastManualSkipTime = DateTime.now();
+    if (!isRetry) {
+      _hasRetriedCurrentPlay = false;
+    }
     _recordSongPlayback(song);
     notifyListeners();
     _saveQueueState();
@@ -2766,10 +2783,11 @@ class PlayerProvider extends ChangeNotifier with WidgetsBindingObserver {
     _updateAndroidAuto();
     _refreshArtworkUrl().catchError((_) {});
 
-    // Ensure any previously active audio stream is detached without blocking UI or delaying stream load
+    // Silence previous audio immediately if playing locally so rapid skips feel crisp,
+    // without tearing down the native audio pipeline via stop().
     try {
-      if (_audioPlayer.playing || _audioPlayer.processingState != ProcessingState.idle) {
-        _audioPlayer.stop().catchError((_) {});
+      if (_audioPlayer.playing) {
+        unawaited(_audioPlayer.pause().catchError((_) {}));
       }
     } catch (_) {}
     if (currentGen != _playGeneration) return;
@@ -2799,6 +2817,7 @@ class PlayerProvider extends ChangeNotifier with WidgetsBindingObserver {
             if (qIdx != -1) {
               _queue[qIdx] = updatedSong;
             }
+            _replaceIdInShuffleHistory(oldId, resolvedYtId);
             song = updatedSong;
             if (_currentSong?.id == oldId || _currentSong?.id == updatedSong.id) {
               _currentSong = updatedSong;
@@ -2947,9 +2966,11 @@ class PlayerProvider extends ChangeNotifier with WidgetsBindingObserver {
             return;
           }
 
-          // Await ReplayGain and restore effective volume on the newly loaded audio track
-          await _applyReplayGain(song);
-          await _audioPlayer.setVolume(_effectiveVolume);
+          // Guard against stale native playing=false events while engine starts playback
+          _optimisticLocalPlayPauseState = true;
+          _optimisticLocalPlayPauseTime = DateTime.now();
+          unawaited(_audioPlayer.setVolume(_effectiveVolume));
+          unawaited(_applyReplayGain(song));
 
           try {
             await _audioPlayer.play();
@@ -2962,6 +2983,30 @@ class PlayerProvider extends ChangeNotifier with WidgetsBindingObserver {
           _manageDesktopPositionTimer();
           notifyListeners();
 
+          // Safety check: if native player stayed paused/idle after play(), re-trigger play()
+          // so the user never has to manually press Pause -> Play.
+          Future.delayed(const Duration(milliseconds: 150), () {
+            if (currentGen == _playGeneration &&
+                _isPlaying &&
+                !_audioPlayer.playing &&
+                _lastUserPauseTime == null) {
+              _audioPlayer.play().catchError((_) {});
+            }
+          });
+          Future.delayed(const Duration(milliseconds: 500), () async {
+            if (currentGen == _playGeneration &&
+                _isPlaying &&
+                !_audioPlayer.playing &&
+                _lastUserPauseTime == null &&
+                _audioPlayer.processingState == ProcessingState.idle) {
+              debugPrint('[Player] Auto-recovering silent idle state after play()...');
+              await _prepareCurrentSong();
+              if (currentGen == _playGeneration && _isPlaying && _lastUserPauseTime == null) {
+                await _audioPlayer.play().catchError((_) {});
+              }
+            }
+          });
+
           // Instant Preload: aggressively prepare the next track immediately
           final nextSongToPreload = _getNextSongToPreload();
           if (nextSongToPreload != null && nextSongToPreload.id != _currentSong?.id) {
@@ -2970,10 +3015,15 @@ class PlayerProvider extends ChangeNotifier with WidgetsBindingObserver {
           }
           _preResolveUpcomingQueue();
 
-          // Background auto-cache on Desktop for subsequent 0ms instant plays from disk
+          // Background auto-cache on Desktop for subsequent 0ms instant plays from disk.
+          // Defer by 3s so initial libmpv audio buffering gets full network bandwidth.
           if (!kIsWeb && (Platform.isWindows || Platform.isLinux || Platform.isMacOS)) {
             if (song.isLocal != true && _audioCacheService.getCachedSongFileSync(song.id) == null) {
-              unawaited(_audioCacheService.preloadSong(song, _youtubeService));
+              Future.delayed(const Duration(seconds: 3), () {
+                if (currentGen == _playGeneration && _isPlaying) {
+                  unawaited(_audioCacheService.preloadSong(song, _youtubeService));
+                }
+              });
             }
           }
 
@@ -3209,7 +3259,7 @@ class PlayerProvider extends ChangeNotifier with WidgetsBindingObserver {
               await _audioPlayer.stop().timeout(const Duration(milliseconds: 200));
             } catch (_) {}
             if (currentGen != _playGeneration) return;
-            await playSong(song, playlist: playlist, startIndex: startIndex, forcePlay: true);
+            await playSong(song, playlist: playlist, startIndex: startIndex, forcePlay: true, isRetry: true);
             return;
           }
           _isLoading = false;
@@ -3232,7 +3282,7 @@ class PlayerProvider extends ChangeNotifier with WidgetsBindingObserver {
             '[Player] Retrying playSong for "${song.title}" once with fresh cache...');
         await Future.delayed(const Duration(milliseconds: 300));
         if (currentGen != _playGeneration) return;
-        await playSong(song, playlist: playlist, startIndex: startIndex);
+        await playSong(song, playlist: playlist, startIndex: startIndex, isRetry: true);
         return;
       }
       _hasRetriedCurrentPlay = false;
@@ -3730,21 +3780,31 @@ class PlayerProvider extends ChangeNotifier with WidgetsBindingObserver {
     _lastManualSkipTime = DateTime.now();
     _consecutiveAutoSkipFailures = 0;
     YtDlpService().cancelCurrentExtraction();
-    _audioPlayer.stop().catchError((_) {});
 
     if (_shuffleEnabled && _queue.length > 1) {
-      _shuffleHistory.add(_currentSong?.id ?? '');
-      if (_shuffleHistory.length > 50) _shuffleHistory.removeAt(0);
-      int next;
-      if (_nextShuffledIndex != null &&
-          _nextShuffledIndex != _currentIndex &&
-          _nextShuffledIndex! < _queue.length) {
-        next = _nextShuffledIndex!;
-        _nextShuffledIndex = null;
-      } else {
-        do {
-          next = Random().nextInt(_queue.length);
-        } while (next == _currentIndex);
+      if (_currentSong != null && _currentSong!.id.isNotEmpty) {
+        _shuffleHistory.add(_currentSong!.id);
+        if (_shuffleHistory.length > 50) _shuffleHistory.removeAt(0);
+      }
+      int next = -1;
+      while (_shuffleForwardHistory.isNotEmpty && next == -1) {
+        final forwardId = _shuffleForwardHistory.removeLast();
+        final idx = _queue.indexWhere((s) => s.id == forwardId);
+        if (idx != -1 && idx != _currentIndex) {
+          next = idx;
+        }
+      }
+      if (next == -1) {
+        if (_nextShuffledIndex != null &&
+            _nextShuffledIndex != _currentIndex &&
+            _nextShuffledIndex! < _queue.length) {
+          next = _nextShuffledIndex!;
+          _nextShuffledIndex = null;
+        } else {
+          do {
+            next = Random().nextInt(_queue.length);
+          } while (next == _currentIndex);
+        }
       }
       _currentIndex = next;
       _currentSong = _queue[next];
@@ -3757,9 +3817,12 @@ class PlayerProvider extends ChangeNotifier with WidgetsBindingObserver {
           : Duration.zero;
       _isLoading = true;
       _lastPlaybackError = null;
+      _isPlaying = true;
       notifyListeners();
-      _refreshArtworkUrl().catchError((_) {});
-      _updateAndroidAuto();
+
+      if (_audioPlayer.playing) {
+        unawaited(_audioPlayer.pause().catchError((_) {}));
+      }
 
       _skipDebounceTimer?.cancel();
       _skipDebounceTimer = Timer(_skipDebounceDuration, () {
@@ -3778,10 +3841,13 @@ class PlayerProvider extends ChangeNotifier with WidgetsBindingObserver {
           ? Duration(seconds: _currentSong!.duration!)
           : Duration.zero;
       _isLoading = true;
+      _isPlaying = true;
       _lastPlaybackError = null;
       notifyListeners();
-      _refreshArtworkUrl().catchError((_) {});
-      _updateAndroidAuto();
+
+      if (_audioPlayer.playing) {
+        unawaited(_audioPlayer.pause().catchError((_) {}));
+      }
 
       if (_youtubeService.isYoutube &&
           nextIndex >= _queue.length - 2 &&
@@ -3805,10 +3871,13 @@ class PlayerProvider extends ChangeNotifier with WidgetsBindingObserver {
             ? Duration(seconds: _currentSong!.duration!)
             : Duration.zero;
         _isLoading = true;
+        _isPlaying = true;
         _lastPlaybackError = null;
         notifyListeners();
-        _refreshArtworkUrl().catchError((_) {});
-        _updateAndroidAuto();
+
+        if (_audioPlayer.playing) {
+          unawaited(_audioPlayer.pause().catchError((_) {}));
+        }
 
         _skipDebounceTimer?.cancel();
         _skipDebounceTimer = Timer(_skipDebounceDuration, () {
@@ -3916,7 +3985,7 @@ class PlayerProvider extends ChangeNotifier with WidgetsBindingObserver {
       _positionController.add(Duration.zero);
       _bufferedPosition = Duration.zero;
       _bufferedPositionController.add(Duration.zero);
-      await seek(Duration.zero);
+      unawaited(seek(Duration.zero));
       return;
     }
     _lastPreviousPressTime = now;
@@ -4000,12 +4069,17 @@ class PlayerProvider extends ChangeNotifier with WidgetsBindingObserver {
     _lastManualSkipTime = DateTime.now();
     _consecutiveAutoSkipFailures = 0;
     YtDlpService().cancelCurrentExtraction();
-    _audioPlayer.stop().catchError((_) {});
 
     if (_shuffleEnabled && _shuffleHistory.isNotEmpty) {
       final prevId = _shuffleHistory.removeLast();
       final prev = _queue.indexWhere((s) => s.id == prevId);
       if (prev != -1) {
+        if (_currentSong != null && _currentSong!.id.isNotEmpty) {
+          _shuffleForwardHistory.add(_currentSong!.id);
+          if (_shuffleForwardHistory.length > 50) {
+            _shuffleForwardHistory.removeAt(0);
+          }
+        }
         _currentIndex = prev;
         _currentSong = _queue[prev];
         _position = Duration.zero;
@@ -4014,10 +4088,13 @@ class PlayerProvider extends ChangeNotifier with WidgetsBindingObserver {
             ? Duration(seconds: _currentSong!.duration!)
             : Duration.zero;
         _isLoading = true;
+        _isPlaying = true;
         _lastPlaybackError = null;
         notifyListeners();
-        _refreshArtworkUrl().catchError((_) {});
-        _updateAndroidAuto();
+
+        if (_audioPlayer.playing) {
+          unawaited(_audioPlayer.pause().catchError((_) {}));
+        }
 
         _skipDebounceTimer?.cancel();
         _skipDebounceTimer = Timer(_skipDebounceDuration, () {
@@ -4039,10 +4116,13 @@ class PlayerProvider extends ChangeNotifier with WidgetsBindingObserver {
           ? Duration(seconds: _currentSong!.duration!)
           : Duration.zero;
       _isLoading = true;
+      _isPlaying = true;
       _lastPlaybackError = null;
       notifyListeners();
-      _refreshArtworkUrl().catchError((_) {});
-      _updateAndroidAuto();
+
+      if (_audioPlayer.playing) {
+        unawaited(_audioPlayer.pause().catchError((_) {}));
+      }
 
       _skipDebounceTimer?.cancel();
       _skipDebounceTimer = Timer(_skipDebounceDuration, () {
@@ -4062,10 +4142,13 @@ class PlayerProvider extends ChangeNotifier with WidgetsBindingObserver {
             ? Duration(seconds: _currentSong!.duration!)
             : Duration.zero;
         _isLoading = true;
+        _isPlaying = true;
         _lastPlaybackError = null;
         notifyListeners();
-        _refreshArtworkUrl().catchError((_) {});
-        _updateAndroidAuto();
+
+        if (_audioPlayer.playing) {
+          unawaited(_audioPlayer.pause().catchError((_) {}));
+        }
 
         _skipDebounceTimer?.cancel();
         _skipDebounceTimer = Timer(_skipDebounceDuration, () {
@@ -4090,6 +4173,7 @@ class PlayerProvider extends ChangeNotifier with WidgetsBindingObserver {
   void toggleShuffle() {
     _shuffleEnabled = !_shuffleEnabled;
     _shuffleHistory.clear();
+    _shuffleForwardHistory.clear();
     if (_shuffleEnabled && _queue.length > 1 && _currentSong != null) {
       final currentSong = _currentSong!;
       _queue.shuffle();
