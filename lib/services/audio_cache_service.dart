@@ -24,6 +24,11 @@ class AudioCacheService {
   final OfflineService _offlineService = OfflineService();
   final YtDlpService _ytdlp = YtDlpService();
 
+  static final HttpClient _sharedDownloadClient = HttpClient()
+    ..connectionTimeout = const Duration(seconds: 15)
+    ..idleTimeout = const Duration(seconds: 25)
+    ..maxConnectionsPerHost = 6;
+
   String? _cacheDirPath;
   final Map<String, Future<File?>> _inFlightPreloads = {};
 
@@ -166,12 +171,9 @@ class AudioCacheService {
         await partFile.delete().catchError((_) => partFile);
       }
 
-      final client = HttpClient()
-        ..connectionTimeout = const Duration(seconds: 15)
-        ..idleTimeout = const Duration(seconds: 25);
+      final client = _sharedDownloadClient;
 
-      try {
-        final req = await client.getUrl(Uri.parse(streamInfo.url));
+      final req = await client.getUrl(Uri.parse(streamInfo.url));
         bool hasUserAgent = false;
         streamInfo.headers.forEach((k, v) {
           final lower = k.toLowerCase();
@@ -188,7 +190,9 @@ class AudioCacheService {
             HttpHeaders.userAgentHeader,
             Platform.isAndroid
                 ? 'Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Mobile Safari/537.36'
-                : 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+                : Platform.isIOS
+                    ? 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1'
+                    : 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
           );
         }
         req.headers.set(HttpHeaders.acceptHeader, '*/*');
@@ -239,9 +243,6 @@ class AudioCacheService {
           await partFile.delete().catchError((_) => partFile);
           return null;
         }
-      } finally {
-        client.close(force: true);
-      }
     } catch (e) {
       debugPrint('[AudioCache] Preload failed for "${song.title}": $e');
       return null;

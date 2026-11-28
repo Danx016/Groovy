@@ -53,8 +53,8 @@ class AuthProvider extends ChangeNotifier {
     // Immediate ping on active session
     _apiService.pingSession(_token!);
 
-    // Periodic heartbeat every 8 seconds while app is open and connected
-    _heartbeatTimer = Timer.periodic(const Duration(seconds: 8), (_) {
+    // Periodic heartbeat every 30 seconds while app is open and connected
+    _heartbeatTimer = Timer.periodic(const Duration(seconds: 30), (_) {
       if (_token != null && _token!.isNotEmpty && !_disposed) {
         _apiService.pingSession(_token!);
       }

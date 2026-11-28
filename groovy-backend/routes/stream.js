@@ -7,6 +7,27 @@ const { spawn } = require('child_process');
 // In-memory stream cache: videoId/songId -> { ts, data }
 const streamCache = new Map();
 const STREAM_CACHE_TTL = 5.5 * 60 * 60 * 1000; // 5.5 hours
+const MAX_CACHE_ENTRIES = 3000;
+
+function setStreamCache(key, data) {
+  if (streamCache.size >= MAX_CACHE_ENTRIES) {
+    const oldestKey = streamCache.keys().next().value;
+    if (oldestKey !== undefined) streamCache.delete(oldestKey);
+  }
+  streamCache.set(key, { ts: Date.now(), data });
+}
+
+function isStreamUrlExpired(url) {
+  try {
+    const u = new URL(url);
+    const exp = parseInt(u.searchParams.get('expire') || '', 10);
+    if (!Number.isNaN(exp)) {
+      const nowSec = Math.floor(Date.now() / 1000);
+      return nowSec >= exp - 180;
+    }
+  } catch (_) {}
+  return false;
+}
 
 // Song ID to Video ID map (for Deezer dz_..., etc.): songId -> videoId
 const songToVideoMap = new Map();
@@ -114,9 +135,20 @@ async function resolveVideoId(songId, title, artist) {
         const contents = shelf?.contents || [];
         for (const item of contents) {
           const flex = item?.musicResponsiveListItemRenderer;
+          const titleRuns = flex?.flexColumns?.[0]?.musicResponsiveListItemFlexColumnRenderer?.text?.runs || [];
+          const itemTitle = (titleRuns[0]?.text || '').toLowerCase();
+          const origLower = (title || '').toLowerCase();
+          const blocked = ['cover', 'karaoke', 'parodia', 'parody', 'instrumental', '8d', 'slowed', 'nightcore', 'ai cover', 'ia cover'];
+          if (blocked.some((b) => !origLower.includes(b) && itemTitle.includes(b))) {
+            continue;
+          }
           const navEndpoint = flex?.overlay?.musicItemThumbnailOverlayRenderer?.content?.musicPlayButtonRenderer?.playNavigationEndpoint;
           const vid = navEndpoint?.watchEndpoint?.videoId;
           if (vid && /^[a-zA-Z0-9_-]{11}$/.test(vid)) {
+            if (songToVideoMap.size >= MAX_CACHE_ENTRIES) {
+              const oldest = songToVideoMap.keys().next().value;
+              if (oldest !== undefined) songToVideoMap.delete(oldest);
+            }
             songToVideoMap.set(songId, vid);
             return vid;
           }
@@ -156,6 +188,92 @@ async function resolveVideoId(songId, title, artist) {
   } catch (_) {}
 
   return '';
+}
+
+/**
+ * Ultra-fast (~150-300ms) direct Innertube player extraction in Node.js
+ * Avoids spawning a Python yt-dlp subprocess for most requests.
+ */
+async function extractViaInnertube(videoId) {
+  const iosUa = 'com.google.ios.youtube/19.29.1 (iPhone16,2; U; CPU iOS 17_5_1 like Mac OS X;)';
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 2200);
+  try {
+    const resp = await fetch('https://www.youtube.com/youtubei/v1/player?prettyPrint=false', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'User-Agent': iosUa,
+      },
+      body: JSON.stringify({
+        videoId,
+        context: {
+          client: {
+            clientName: 'IOS',
+            clientVersion: '19.29.1',
+            deviceMake: 'Apple',
+            deviceModel: 'iPhone16,2',
+            osName: 'iPhone',
+            osVersion: '17.5.1.21F90',
+            hl: 'es',
+            gl: 'US',
+          },
+        },
+        contentCheckOk: true,
+        racyCheckOk: true,
+      }),
+      signal: controller.signal,
+    });
+    if (!resp.ok) return null;
+    const json = await resp.json();
+    const formats = json?.streamingData?.adaptiveFormats;
+    if (!Array.isArray(formats) || formats.length === 0) return null;
+
+    let best = null;
+    let bestScore = -1;
+    for (const f of formats) {
+      const mime = String(f?.mimeType || '');
+      if (!mime.startsWith('audio/')) continue;
+      const url = String(f?.url || '');
+      if (!url) continue;
+      const bitrate = Number(f?.bitrate || 0);
+      // Prefer MP4/M4A (AAC) so it works natively on iOS AVPlayer, Android, and Desktop
+      const score = mime.includes('audio/mp4') ? bitrate + 500000 : bitrate;
+      if (score > bestScore) {
+        bestScore = score;
+        best = f;
+      }
+    }
+    if (!best) return null;
+    const mime = String(best.mimeType || '');
+    return {
+      videoId,
+      url: String(best.url),
+      headers: {
+        'User-Agent': iosUa,
+        'Origin': 'https://www.youtube.com',
+        'Referer': 'https://www.youtube.com/',
+      },
+      ext: mime.includes('audio/mp4') ? 'm4a' : 'webm',
+      title: json?.videoDetails?.title || '',
+      duration: Number(json?.videoDetails?.lengthSeconds || 0),
+    };
+  } catch (_) {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * Extract audio stream info via Innertube fast-path first, falling back to yt-dlp
+ */
+async function extractFastOrYtDlp(videoId) {
+  const fast = await extractViaInnertube(videoId);
+  if (fast && fast.url) {
+    return fast;
+  }
+  return extractStreamInfo(videoId);
 }
 
 /**
@@ -250,7 +368,7 @@ router.get('/resolve', async (req, res) => {
   // 1. Check in-memory cache (< 5ms)
   if (!forceRefresh && streamCache.has(cacheKey)) {
     const cached = streamCache.get(cacheKey);
-    if (Date.now() - cached.ts < STREAM_CACHE_TTL) {
+    if (Date.now() - cached.ts < STREAM_CACHE_TTL && !isStreamUrlExpired(cached.data?.url)) {
       res.set('X-Cache', 'HIT');
       return res.json({
         success: true,
@@ -291,15 +409,16 @@ router.get('/resolve', async (req, res) => {
     // Check cache by videoId
     if (!forceRefresh && streamCache.has(videoId)) {
       const cached = streamCache.get(videoId);
-      if (Date.now() - cached.ts < STREAM_CACHE_TTL) {
+      if (Date.now() - cached.ts < STREAM_CACHE_TTL && !isStreamUrlExpired(cached.data?.url)) {
         return cached.data;
       }
+      streamCache.delete(videoId);
     }
 
-    const info = await extractStreamInfo(videoId);
-    streamCache.set(videoId, { ts: Date.now(), data: info });
+    const info = await extractFastOrYtDlp(videoId);
+    setStreamCache(videoId, info);
     if (cacheKey !== videoId) {
-      streamCache.set(cacheKey, { ts: Date.now(), data: info });
+      setStreamCache(cacheKey, info);
     }
     return info;
   })();
