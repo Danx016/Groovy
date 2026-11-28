@@ -1,5 +1,7 @@
+import 'dart:async';
 import 'dart:convert';
 import 'package:flutter/foundation.dart';
+import 'package:just_audio/just_audio.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 class EqualizerPreset {
@@ -41,12 +43,46 @@ class EqualizerService extends ChangeNotifier {
   double _virtualizer = 0.0; // 0.0 to 1.0
 
   bool _initialized = false;
+  AndroidEqualizer? _androidEqualizer;
 
   bool get isEnabled => _enabled;
   String get currentPresetName => _currentPresetName;
   List<double> get bandGains => List.unmodifiable(_bandGains);
   double get bassBoost => _bassBoost;
   double get virtualizer => _virtualizer;
+
+  void attachAndroidEqualizer(AndroidEqualizer eq) {
+    _androidEqualizer = eq;
+    unawaited(initialize().then((_) => _applyToEngine()));
+  }
+
+  Future<void> _applyToEngine() async {
+    final eq = _androidEqualizer;
+    if (eq == null) return;
+    try {
+      await eq.setEnabled(_enabled);
+      if (!_enabled) return;
+      final params = await eq.parameters;
+      final bands = params.bands;
+      if (bands.isEmpty) return;
+
+      for (int i = 0; i < bands.length; i++) {
+        double targetGain;
+        if (i < _bandGains.length) {
+          targetGain = _bandGains[i];
+        } else {
+          targetGain = _bandGains.last;
+        }
+        // Fold Bass Boost into the low-frequency bands (60Hz & 230Hz)
+        if (i == 0) targetGain += _bassBoost * 6.0;
+        if (i == 1) targetGain += _bassBoost * 3.0;
+        final clamped = targetGain.clamp(params.minDecibels, params.maxDecibels);
+        await bands[i].setGain(clamped);
+      }
+    } catch (e) {
+      debugPrint('[Equalizer] Error applying AndroidEqualizer: $e');
+    }
+  }
 
   Future<void> initialize() async {
     if (_initialized) return;
@@ -71,18 +107,20 @@ class EqualizerService extends ChangeNotifier {
 
   Future<void> setEnabled(bool enabled) async {
     _enabled = enabled;
+    unawaited(_applyToEngine());
+    notifyListeners();
     final prefs = await SharedPreferences.getInstance();
     await prefs.setBool(_keyEnabled, enabled);
-    notifyListeners();
   }
 
   Future<void> setPreset(String presetName) async {
     _currentPresetName = presetName;
-    _applyPresetByName(presetName);
+    _applyPresetByName(presetName, notify: false);
+    unawaited(_applyToEngine());
+    notifyListeners();
     final prefs = await SharedPreferences.getInstance();
     await prefs.setString(_keyPreset, presetName);
     await prefs.setString(_keyCustomGains, jsonEncode(_bandGains));
-    notifyListeners();
   }
 
   void _applyPresetByName(String name, {bool notify = true}) {
@@ -99,25 +137,28 @@ class EqualizerService extends ChangeNotifier {
     if (bandIndex < 0 || bandIndex >= _bandGains.length) return;
     _bandGains[bandIndex] = gain.clamp(-12.0, 12.0);
     _currentPresetName = 'Personalizado';
+    unawaited(_applyToEngine());
+    notifyListeners();
 
     final prefs = await SharedPreferences.getInstance();
     await prefs.setString(_keyPreset, _currentPresetName);
     await prefs.setString(_keyCustomGains, jsonEncode(_bandGains));
-    notifyListeners();
   }
 
   Future<void> setBassBoost(double value) async {
     _bassBoost = value.clamp(0.0, 1.0);
+    unawaited(_applyToEngine());
+    notifyListeners();
     final prefs = await SharedPreferences.getInstance();
     await prefs.setDouble(_keyBassBoost, _bassBoost);
-    notifyListeners();
   }
 
   Future<void> setVirtualizer(double value) async {
     _virtualizer = value.clamp(0.0, 1.0);
+    unawaited(_applyToEngine());
+    notifyListeners();
     final prefs = await SharedPreferences.getInstance();
     await prefs.setDouble(_keyVirtualizer, _virtualizer);
-    notifyListeners();
   }
 
   /// Builds the mpv / lavfi filter string for audio engine filtering on Windows/Linux/macOS

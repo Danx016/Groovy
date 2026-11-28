@@ -18,14 +18,32 @@ class NavigationHelper {
     return isDesktop ? desktopNavigatorKey : mobileNavigatorKey;
   }
 
+  static Route<T> _buildSmoothRoute<T>(Widget page) {
+    return PageRouteBuilder<T>(
+      pageBuilder: (_, __, ___) => RepaintBoundary(child: page),
+      transitionDuration: const Duration(milliseconds: 200),
+      reverseTransitionDuration: const Duration(milliseconds: 180),
+      transitionsBuilder: (_, animation, __, child) {
+        final curved = CurvedAnimation(
+          parent: animation,
+          curve: Curves.easeOutCubic,
+          reverseCurve: Curves.easeInCubic,
+        );
+        return FadeTransition(
+          opacity: curved,
+          child: child,
+        );
+      },
+    );
+  }
+
   static Future<T?> push<T>(BuildContext context, Widget page) {
+    final route = _buildSmoothRoute<T>(page);
     final nav = navigatorKey.currentState;
     if (nav != null) {
-      return nav.push<T>(MaterialPageRoute(builder: (_) => page));
+      return nav.push<T>(route);
     }
-    return Navigator.of(
-      context,
-    ).push<T>(MaterialPageRoute(builder: (_) => page));
+    return Navigator.of(context).push<T>(route);
   }
 
   static Future<T?> pushRoute<T>(BuildContext context, Route<T> route) {

@@ -167,16 +167,25 @@ class AutoDjService extends ChangeNotifier {
           return await _getSimilarSongs(currentSong, existingIds);
 
         case AutoDjMode.sameGenre:
-          if (currentSong?.genre == null) {
-            return await _getShuffledLibrarySongs(existingIds);
+          final genre = currentSong?.genre;
+          if (genre != null && genre.isNotEmpty) {
+            return await _getSameGenreSongs(genre, existingIds);
           }
-          return await _getSameGenreSongs(currentSong!.genre!, existingIds);
+          if (currentSong != null) {
+            return await _getSimilarSongs(currentSong, existingIds);
+          }
+          return await _getShuffledLibrarySongs(existingIds);
 
         case AutoDjMode.sameArtist:
-          if (currentSong?.artistId == null) {
+          final artistTarget = (currentSong?.artist != null &&
+                  currentSong!.artist!.isNotEmpty &&
+                  currentSong.artist != 'Unknown Artist')
+              ? currentSong.artist!
+              : currentSong?.artistId;
+          if (artistTarget == null || artistTarget.isEmpty) {
             return await _getShuffledLibrarySongs(existingIds);
           }
-          return await _getSameArtistSongs(currentSong!.artistId!, existingIds);
+          return await _getSameArtistSongs(artistTarget, existingIds);
 
         case AutoDjMode.smartMix:
           return await _getSmartMixSongs(
@@ -202,6 +211,9 @@ class AutoDjService extends ChangeNotifier {
   ) async {
     final similarSongs = await _youtubeService!.getSimilarSongs(
       song.id,
+      artist: song.artist,
+      title: song.title,
+      genre: song.genre,
       count: _songsToAdd * 2,
     );
 
@@ -269,34 +281,49 @@ class AutoDjService extends ChangeNotifier {
     final List<Future<List<Song>>> futures = [];
 
     if (currentSong != null) {
-      
       futures.add(
         _youtubeService!.getSimilarSongs(
           currentSong.id,
-          count: (_songsToAdd * 0.4).ceil(),
+          artist: currentSong.artist,
+          title: currentSong.title,
+          genre: currentSong.genre,
+          count: _songsToAdd * 2,
         ),
       );
 
-      if (currentSong.genre != null) {
+      if (currentSong.genre != null && currentSong.genre!.isNotEmpty) {
         futures.add(
           _youtubeService!.getSongsByGenre(
             currentSong.genre!,
-            size: (_songsToAdd * 0.3).ceil(),
+            size: _songsToAdd,
           ),
         );
       }
-    }
 
-    if (_recommendationService != null) {
-      final topGenres = _recommendationService!.getRecommendedGenres(limit: 3);
-      for (final genre in topGenres.take(2)) {
-        futures.add(_youtubeService!.getSongsByGenre(genre, size: 3));
+      final artistTarget = (currentSong.artist != null &&
+              currentSong.artist!.isNotEmpty &&
+              currentSong.artist != 'Unknown Artist')
+          ? currentSong.artist!
+          : null;
+      if (artistTarget != null) {
+        futures.add(
+          _youtubeService!.getArtistTopSongs(
+            artistTarget,
+            count: (_songsToAdd * 0.5).ceil(),
+          ),
+        );
       }
+    } else {
+      if (_recommendationService != null) {
+        final topGenres = _recommendationService!.getRecommendedGenres(limit: 3);
+        for (final genre in topGenres.take(2)) {
+          futures.add(_youtubeService!.getSongsByGenre(genre, size: 3));
+        }
+      }
+      futures.add(
+        _youtubeService!.getRandomSongs(size: (_songsToAdd * 0.3).ceil()),
+      );
     }
-
-    futures.add(
-      _youtubeService!.getRandomSongs(size: (_songsToAdd * 0.3).ceil()),
-    );
 
     if (currentSong != null &&
         availableSongs != null &&

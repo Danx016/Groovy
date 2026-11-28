@@ -6,6 +6,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:just_audio/just_audio.dart';
 import 'package:rxdart/rxdart.dart';
+import 'equalizer_service.dart';
 
 /// Background-service audio handler (iOS + Android).
 ///
@@ -56,10 +57,15 @@ class GroovyAudioHandler extends BaseAudioHandler with SeekHandler {
             : null,
       );
 
-  final AudioPlayer _player = AudioPlayer(
+  final AndroidEqualizer _androidEqualizer = AndroidEqualizer();
+
+  late final AudioPlayer _player = AudioPlayer(
     handleAudioSessionActivation: !_ownsFocusNatively,
     handleInterruptions: !_ownsFocusNatively,
     audioLoadConfiguration: _lowLatencyAudioLoadConfiguration,
+    audioPipeline: (!kIsWeb && Platform.isAndroid)
+        ? AudioPipeline(androidAudioEffects: [_androidEqualizer])
+        : null,
   );
   static const _pitchChannel = MethodChannel('com.groovy.music/pitch');
 
@@ -136,6 +142,9 @@ class GroovyAudioHandler extends BaseAudioHandler with SeekHandler {
   StreamSubscription<PlaybackState>? _playbackEventSubscription;
 
   GroovyAudioHandler() {
+    if (!kIsWeb && Platform.isAndroid) {
+      EqualizerService().attachAndroidEqualizer(_androidEqualizer);
+    }
     // Seed initial playbackState with full system actions and controls so OS / headphones recognize media controls immediately
     playbackState.add(
       PlaybackState(

@@ -1799,7 +1799,13 @@ class YoutubeService {
 
   // ── Related / Top songs ───────────────────────────────────────────────────
 
-  Future<List<Song>> getSimilarSongs(String videoId, {int count = 50}) async {
+  Future<List<Song>> getSimilarSongs(
+    String videoId, {
+    String? artist,
+    String? title,
+    String? genre,
+    int count = 50,
+  }) async {
     try {
       var cleanId = videoId.replaceFirst('ytmusic://', '').replaceFirst('yt_', '').trim();
       if (!RegExp(r'^[a-zA-Z0-9_-]{11}$').hasMatch(cleanId)) {
@@ -1813,45 +1819,101 @@ class YoutubeService {
           }
         }
       }
-      final radioRaw = await _ytdlp.getRadioTracks(cleanId, limit: count);
-      if (radioRaw.isNotEmpty) {
-        final songs = radioRaw.map(_mapDictToSong).toList();
-        final seenTitles = <String>{};
-        return songs.where((s) {
-          if (s.id == cleanId) return false;
+
+      // Detect genre from explicit parameter, or from title/artist keywords
+      final effectiveGenre = (genre != null && genre.trim().isNotEmpty)
+          ? genre.trim()
+          : detectGenreInQuery('${title ?? ''} ${artist ?? ''}');
+
+      final seenTitles = <String>{};
+      if (title != null && title.trim().isNotEmpty) {
+        final normOrig = SongTitleUtils.normalizeTitle(title);
+        if (normOrig.isNotEmpty) seenTitles.add(normOrig);
+      }
+
+      bool isGenreCompatible(Song s) {
+        if (effectiveGenre == null) return true;
+        final targetGenreKey = detectGenreInQuery(effectiveGenre) ?? _normalize(effectiveGenre);
+        final songGenreKey = detectGenreInQuery('${s.genre ?? ''} ${s.title} ${s.album ?? ''}');
+        // If the candidate explicitly matches a DIFFERENT genre, exclude it
+        if (songGenreKey != null && songGenreKey != targetGenreKey) {
+          return false;
+        }
+        return true;
+      }
+
+      List<Song> filterSongs(List<Song> raw) {
+        return raw.where((s) {
+          if (s.id == cleanId || s.id == videoId) return false;
+          if (!isGenreCompatible(s)) return false;
           final norm = SongTitleUtils.normalizeTitle(s.title);
           return norm.isNotEmpty && seenTitles.add(norm);
         }).toList();
       }
 
-      // Fallback: If radio playlist failed, look up video info to discover artist
-      final info = await _ytdlp.getVideoInfo(cleanId);
-      final artistName = info?['artist'] ?? info?['uploader'];
-      final originalTitleNorm = SongTitleUtils.normalizeTitle(info?['title']);
+      // 1. If a specific genre is active (e.g. Salsa, Vallenato, Reggaeton),
+      // anchor recommendations to that genre + artist so playback never drifts to Electronica/Rock.
+      if (effectiveGenre != null) {
+        final cleanArtist = (artist != null &&
+                artist.trim().isNotEmpty &&
+                artist != 'Unknown Artist')
+            ? artist.trim()
+            : '';
+        final genreSongsFuture = getSongsByGenre(effectiveGenre, count: count);
+        final artistSongsFuture = cleanArtist.isNotEmpty
+            ? _ytdlp.search('$cleanArtist $effectiveGenre', limit: (count / 2).ceil())
+            : Future.value(<Map<String, dynamic>>[]);
+        final radioFuture = RegExp(r'^[a-zA-Z0-9_-]{11}$').hasMatch(cleanId)
+            ? _ytdlp.getRadioTracks(cleanId, limit: (count / 2).ceil())
+            : Future.value(<Map<String, dynamic>>[]);
 
-      // IMPORTANT: DO NOT search the song title! Searching the title brings back 20 versions of the same song!
-      // Instead, search for artist top songs / recommendations:
-      final query = (artistName != null &&
-              artistName.toString().trim().isNotEmpty &&
-              artistName != 'Unknown Artist')
-          ? '$artistName exitos'
-          : 'top canciones recomendadas';
-
-      final rawResults = await _ytdlp.search(query, limit: count);
-      final songs = rawResults.map(_mapDictToSong).toList();
-
-      final seenTitles = <String>{};
-      if (originalTitleNorm.isNotEmpty) {
-        seenTitles.add(originalTitleNorm);
+        final genreSongs = await genreSongsFuture;
+        final artistRaw = await artistSongsFuture;
+        final radioRaw = await radioFuture;
+        final combined = <Song>[
+          ...artistRaw.map(_mapDictToSong),
+          ...genreSongs,
+          ...radioRaw.map(_mapDictToSong),
+        ];
+        final filtered = filterSongs(combined);
+        if (filtered.isNotEmpty) {
+          return filtered.take(count).toList();
+        }
       }
 
-      return songs.where((s) {
-        if (s.id == cleanId) return false;
-        final norm = SongTitleUtils.normalizeTitle(s.title);
-        if (norm.isEmpty || seenTitles.contains(norm)) return false;
-        seenTitles.add(norm);
-        return true;
-      }).toList();
+      // 2. YouTube Music Radio (RDAMVM) seeded by videoId
+      if (RegExp(r'^[a-zA-Z0-9_-]{11}$').hasMatch(cleanId)) {
+        final radioRaw = await _ytdlp.getRadioTracks(cleanId, limit: count);
+        if (radioRaw.isNotEmpty) {
+          final filtered = filterSongs(radioRaw.map(_mapDictToSong).toList());
+          if (filtered.isNotEmpty) return filtered;
+        }
+      }
+
+      // 3. Fallback: Search by artist's top songs (using passed artist first, then getVideoInfo)
+      String? artistName = (artist != null &&
+              artist.trim().isNotEmpty &&
+              artist != 'Unknown Artist')
+          ? artist.trim()
+          : null;
+      if (artistName == null && RegExp(r'^[a-zA-Z0-9_-]{11}$').hasMatch(cleanId)) {
+        final info = await _ytdlp.getVideoInfo(cleanId);
+        final rawArtist = info?['artist'] ?? info?['uploader'];
+        if (rawArtist != null &&
+            rawArtist.toString().trim().isNotEmpty &&
+            rawArtist != 'Unknown Artist') {
+          artistName = rawArtist.toString().trim();
+        }
+        final infoTitleNorm = SongTitleUtils.normalizeTitle(info?['title']);
+        if (infoTitleNorm.isNotEmpty) seenTitles.add(infoTitleNorm);
+      }
+
+      final query = artistName != null
+          ? '$artistName exitos'
+          : (effectiveGenre != null ? '$effectiveGenre exitos' : 'top canciones recomendadas');
+
+      final rawResults = await _ytdlp.search(query, limit: count);
+      return filterSongs(rawResults.map(_mapDictToSong).toList());
     } catch (e) {
       debugPrint('[YouTube] getSimilarSongs error: $e');
       return [];

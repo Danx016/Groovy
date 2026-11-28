@@ -2500,10 +2500,29 @@ class PlayerProvider extends ChangeNotifier with WidgetsBindingObserver {
     });
   }
 
+  String? _inferGenreForSong(Song song) {
+    if (song.genre != null && song.genre!.trim().isNotEmpty) {
+      return song.genre!.trim();
+    }
+    for (final s in _queue) {
+      if (s.genre != null && s.genre!.trim().isNotEmpty) {
+        return s.genre!.trim();
+      }
+    }
+    return YoutubeService.detectGenreInQuery('${song.title} ${song.artist ?? ''}');
+  }
+
   Future<void> _fetchAndQueueRadioTracks(Song song) async {
     if (_currentSong?.id != song.id) return;
     try {
-      final similar = await _youtubeService.getSimilarSongs(song.id, count: 25);
+      final inferredGenre = _inferGenreForSong(song);
+      final similar = await _youtubeService.getSimilarSongs(
+        song.id,
+        artist: song.artist,
+        title: song.title,
+        genre: inferredGenre,
+        count: 25,
+      );
       if (similar.isNotEmpty && _currentSong?.id == song.id) {
         final existingIds = _queue.map((s) => s.id).toSet();
         final existingTitles =
@@ -3903,7 +3922,13 @@ class PlayerProvider extends ChangeNotifier with WidgetsBindingObserver {
       unawaited(() async {
         try {
           final moreSimilar = await _youtubeService
-              .getSimilarSongs(_currentSong!.id, count: 20)
+              .getSimilarSongs(
+                _currentSong!.id,
+                artist: _currentSong!.artist,
+                title: _currentSong!.title,
+                genre: _inferGenreForSong(_currentSong!),
+                count: 20,
+              )
               .timeout(const Duration(seconds: 5), onTimeout: () => []);
           if (skipGen != _skipGeneration) return;
           final existingIds = _queue.map((s) => s.id).toSet();
