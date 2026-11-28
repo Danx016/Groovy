@@ -306,25 +306,20 @@ class _NowPlayingScreenState extends State<NowPlayingScreen> {
         }
       });
 
-      // 4. Stagger background work so UI frame stays 120 FPS buttery smooth
+      // 4. Stagger background work until AFTER the 350-450ms transition animation finishes
+      // so PaletteGenerator and lyrics parsing never drop frames during the animation.
       if (cachedColors == null || isImageChange) {
-        _colorDebounceTimer = Timer(const Duration(milliseconds: 140), () {
+        _colorDebounceTimer = Timer(const Duration(milliseconds: 420), () {
           if (mounted) _extractColors();
         });
       }
 
       if (isSongChange && !hasCachedLyrics && !alreadyChecked) {
-        final delay = (!kIsWeb && (Platform.isWindows || Platform.isLinux || Platform.isMacOS))
-            ? const Duration(milliseconds: 40)
-            : const Duration(milliseconds: 200);
-        _lyricsDebounceTimer = Timer(delay, () {
+        _lyricsDebounceTimer = Timer(const Duration(milliseconds: 450), () {
           if (mounted) _fetchLyrics();
         });
       } else if (!isSongChange && _fetchedLyrics.isEmpty && !hasCachedLyrics && !_isFetchingLyrics) {
-        final delay = (!kIsWeb && (Platform.isWindows || Platform.isLinux || Platform.isMacOS))
-            ? const Duration(milliseconds: 30)
-            : const Duration(milliseconds: 150);
-        _lyricsDebounceTimer ??= Timer(delay, () {
+        _lyricsDebounceTimer ??= Timer(const Duration(milliseconds: 300), () {
           if (mounted) _fetchLyrics();
         });
       }
