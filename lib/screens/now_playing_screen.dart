@@ -124,6 +124,8 @@ class _NowPlayingScreenState extends State<NowPlayingScreen> {
   Timer? _lyricsDebounceTimer;
   bool _wasFullScreenBefore = false;
   bool _isWindowFullScreen = false;
+  double _dragOffset = 0.0;
+  bool _isDraggingDown = false;
 
   bool _isLocalFilePath(String? s) {
     if (s == null || s.isEmpty) return false;
@@ -583,38 +585,82 @@ class _NowPlayingScreenState extends State<NowPlayingScreen> {
 
     return Theme(
       data: ThemeData.dark(),
-      child: Scaffold(
-        backgroundColor: Colors.black,
-        body: Stack(
-          children: [
-              // 1. Shared Animated Fluid Mesh Gradient Background
-              Positioned.fill(
-                child: BlurredGradientBackground(
-                  colors: _bgColors,
-                  image: _currentImageProvider ?? widget.image,
-                  child: const SizedBox.expand(),
-                ),
-              ),
-
-              // 2. Foreground Content Area
-              Positioned.fill(
-                child: SafeArea(
-                  top: false, // Explicitly controlled via effectiveTopPadding for pixel-perfect spacing on all devices
-                  bottom: true,
-                  child: LayoutBuilder(
-                    builder: (context, constraints) {
-                      final isLandscape = constraints.maxWidth > constraints.maxHeight;
-
-                      if (isLandscape) {
-                        return _buildLandscapeLayout(context, accentColor);
-                      }
-
-                      return _buildPortraitLayout(context, accentColor, constraints);
-                    },
+      child: GestureDetector(
+        behavior: HitTestBehavior.translucent,
+        onVerticalDragStart: (_) {
+          if (_currentPage == 0) {
+            _isDraggingDown = true;
+          }
+        },
+        onVerticalDragUpdate: (details) {
+          if (!_isDraggingDown && _currentPage != 0) return;
+          final next = _dragOffset + details.delta.dy;
+          setState(() {
+            _isDraggingDown = true;
+            _dragOffset = next < 0 ? 0.0 : next;
+          });
+        },
+        onVerticalDragEnd: (details) {
+          if (!_isDraggingDown) return;
+          final velocity = details.primaryVelocity ?? 0.0;
+          if (_dragOffset > 110 || velocity > 650) {
+            _isDraggingDown = false;
+            _exitFullScreen();
+          } else {
+            setState(() {
+              _isDraggingDown = false;
+              _dragOffset = 0.0;
+            });
+          }
+        },
+        onVerticalDragCancel: () {
+          if (_isDraggingDown || _dragOffset != 0.0) {
+            setState(() {
+              _isDraggingDown = false;
+              _dragOffset = 0.0;
+            });
+          }
+        },
+        child: AnimatedContainer(
+          duration: _isDraggingDown
+              ? Duration.zero
+              : const Duration(milliseconds: 220),
+          curve: Curves.easeOutCubic,
+          transform: Matrix4.translationValues(0.0, _dragOffset, 0.0),
+          child: Scaffold(
+            backgroundColor: Colors.black,
+            body: Stack(
+              children: [
+                  // 1. Shared Animated Fluid Mesh Gradient Background
+                  Positioned.fill(
+                    child: BlurredGradientBackground(
+                      colors: _bgColors,
+                      image: _currentImageProvider ?? widget.image,
+                      child: const SizedBox.expand(),
+                    ),
                   ),
-                ),
+
+                  // 2. Foreground Content Area
+                  Positioned.fill(
+                    child: SafeArea(
+                      top: false, // Explicitly controlled via effectiveTopPadding for pixel-perfect spacing on all devices
+                      bottom: true,
+                      child: LayoutBuilder(
+                        builder: (context, constraints) {
+                          final isLandscape = constraints.maxWidth > constraints.maxHeight;
+
+                          if (isLandscape) {
+                            return _buildLandscapeLayout(context, accentColor);
+                          }
+
+                          return _buildPortraitLayout(context, accentColor, constraints);
+                        },
+                      ),
+                    ),
+                  ),
+                ],
               ),
-            ],
+            ),
           ),
         ),
       );

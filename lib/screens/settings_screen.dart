@@ -178,9 +178,8 @@ class SettingsScreen extends StatelessWidget {
                       iconColor: const Color(0xFFFA2D48),
                       title: 'Ecualizador',
                       subtitle: 'EQ de 5 bandas, Bass Boost y Efecto Espacial',
-                      onTap: () => _navigateToSubScreen(
+                      onTap: () => NavigationHelper.push(
                         context,
-                        'Ecualizador',
                         const EqualizerScreen(),
                       ),
                     ),

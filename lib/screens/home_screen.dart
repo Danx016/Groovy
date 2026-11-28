@@ -6,11 +6,13 @@ import '../models/models.dart';
 import '../providers/library_provider.dart';
 import '../providers/player_provider.dart';
 import '../services/ytdlp_service.dart';
+import '../services/youtube_service.dart';
 import '../services/recommendation_service.dart';
 import '../theme/app_theme.dart';
 import '../utils/navigation_helper.dart';
 import '../widgets/widgets.dart';
 import 'album_screen.dart';
+import 'genre_screen.dart';
 import 'playlist_screen.dart';
 import 'history_screen.dart';
 import 'settings_screen.dart';
@@ -32,12 +34,51 @@ class _HomeScreenState extends State<HomeScreen> {
   bool _hasTriggeredInitialLoad = false;
   String? _lastWarmedSongId;
 
+  static const List<({String title, String genre})> _curatedDefs = [
+    (title: 'Salsa y sabor', genre: 'Salsa'),
+    (title: 'Vallenato', genre: 'Vallenato'),
+    (title: 'Urbano y Reguetón', genre: 'Reggaeton'),
+    (title: 'Éxitos Pop', genre: 'Pop'),
+    (title: 'Electrónica', genre: 'Electronica'),
+  ];
+  final Map<String, List<Song>> _curatedSections = {};
+  List<Album> _featuredAlbums = const [];
+  bool _loadingCurated = false;
+
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addPostFrameCallback((_) {
       RecommendationService().refreshStudiedRecommendations();
+      _loadCuratedHomeSections();
     });
+  }
+
+  Future<void> _loadCuratedHomeSections() async {
+    if (_loadingCurated || _curatedSections.isNotEmpty) return;
+    _loadingCurated = true;
+    try {
+      final yt = Provider.of<YoutubeService>(context, listen: false);
+      final songFutures = _curatedDefs.map(
+        (d) => yt.getSongsByGenre(d.genre, count: 12).catchError((_) => <Song>[]),
+      );
+      final albumsFuture = yt.getAlbumList(size: 10).catchError((_) => <Album>[]);
+      final results = await Future.wait([...songFutures, albumsFuture]);
+
+      if (!mounted) return;
+      setState(() {
+        for (int i = 0; i < _curatedDefs.length; i++) {
+          final list = results[i] as List<Song>;
+          if (list.isNotEmpty) {
+            _curatedSections[_curatedDefs[i].title] = list;
+          }
+        }
+        _featuredAlbums = results.last as List<Album>;
+      });
+    } catch (_) {
+    } finally {
+      _loadingCurated = false;
+    }
   }
 
   String _computeRandomKey(List<Song> songs) {
@@ -227,7 +268,9 @@ class _HomeScreenState extends State<HomeScreen> {
                     recentAlbums.isNotEmpty ||
                     personalizedFeed.isNotEmpty ||
                     mixes.isNotEmpty ||
-                    playlists.isNotEmpty;
+                    playlists.isNotEmpty ||
+                    _curatedSections.isNotEmpty ||
+                    _featuredAlbums.isNotEmpty;
 
                 if (!hasAnyContent) {
                   if (libraryProvider.isLoading) {
@@ -344,7 +387,42 @@ class _HomeScreenState extends State<HomeScreen> {
                           hPad: hPad,
                         ),
 
-                      // 3. PLAYLISTS
+                      // 3. ÁLBUMES DESTACADOS
+                      if (_featuredAlbums.isNotEmpty) ...[
+                        HorizontalScrollSection(
+                          title: 'Álbumes destacados',
+                          padding: EdgeInsets.symmetric(horizontal: hPad),
+                          cardSize: isDesktop ? 180 : 145,
+                          children: _featuredAlbums
+                              .take(10)
+                              .map(
+                                (album) => AlbumCard(
+                                  album: album,
+                                  size: isDesktop ? 180 : 145,
+                                  onTap: () => _openAlbum(context, album.id),
+                                ),
+                              )
+                              .toList(),
+                        ),
+                        const SizedBox(height: 20),
+                      ],
+
+                      // 4. SECCIONES MUSICALES POR GÉNERO
+                      for (final def in _curatedDefs)
+                        if ((_curatedSections[def.title] ?? const []).isNotEmpty)
+                          _buildMixSection(
+                            context: context,
+                            title: def.title,
+                            songs: _curatedSections[def.title]!,
+                            isDesktop: isDesktop,
+                            hPad: hPad,
+                            onSeeAllTap: () => NavigationHelper.push(
+                              context,
+                              GenreScreen(genre: def.genre),
+                            ),
+                          ),
+
+                      // 5. PLAYLISTS
                       if (playlists.isNotEmpty) ...[
                         HorizontalScrollSection(
                           title: AppLocalizations.of(context)!.yourPlaylists,

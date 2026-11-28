@@ -88,19 +88,20 @@ class _NowPlayingMoreMenuState extends State<NowPlayingMoreMenu> {
         decoration: BoxDecoration(
           color: bgColor,
           borderRadius: const BorderRadius.vertical(top: Radius.circular(22)),
-          boxShadow: [
-            BoxShadow(
-              color: Colors.black.withValues(alpha: isDark ? 0.35 : 0.12),
-              blurRadius: 16,
-              offset: const Offset(0, -3),
+          border: Border(
+            top: BorderSide(
+              color: isDark ? Colors.white12 : Colors.black12,
+              width: 0.5,
             ),
-          ],
+          ),
         ),
       child: SafeArea(
         top: false,
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
+        child: SingleChildScrollView(
+          physics: const ClampingScrollPhysics(),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
             const SizedBox(height: 10),
 
             // Top pill handle
@@ -617,6 +618,7 @@ class _NowPlayingMoreMenuState extends State<NowPlayingMoreMenu> {
 
             const SizedBox(height: 12),
           ],
+        ),
         ),
       ),
     ),

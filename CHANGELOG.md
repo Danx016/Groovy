@@ -5,6 +5,21 @@ All notable changes to Groovy will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.2.7] - 2026-11-28
+
+### Added, Fixed & Optimized
+- **Inicio con Más Secciones Musicales**:
+  - Se añadieron secciones curadas en paralelo en `HomeScreen`: *Álbumes destacados*, *Salsa y sabor*, *Vallenato*, *Urbano y Reguetón*, *Éxitos Pop* y *Electrónica*, con acceso directo a cada género.
+- **Continuidad de Género y Artista en Radio / Auto-DJ**:
+  - Al escuchar Salsa, Vallenato, Reguetón o un artista específico, la cola automática mantiene el mismo género/artista en lugar de saltar a otros géneros.
+- **Ecualizador Funcional y Sin Título Repetido**:
+  - Eliminado el doble encabezado `"Ecualizador"` en Ajustes y conectado `AndroidEqualizer` al `AudioPipeline` en tiempo real para las 5 bandas y Bass Boost.
+- **Fluidez Total y Controles Mejorados**:
+  - Deslizar hacia abajo en `NowPlayingScreen` para cerrar la carátula sin usar el botón atrás.
+  - Pre-carga en memoria de carátulas adyacentes (`0 ms` al pasar/atrasar canción).
+  - Corregido el bug donde era necesario pausar dos veces para detener la reproducción.
+  - Menú de 3 puntos y transiciones entre secciones optimizados sin tirones, más Cloud-first con ventana de 400 ms antes de `FastDart`.
+
 ## [2.2.6] - 2026-11-28
 
 ### Fixed & Optimized
