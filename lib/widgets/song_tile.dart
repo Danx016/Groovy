@@ -6,6 +6,7 @@ import '../providers/player_provider.dart';
 import '../providers/library_provider.dart';
 import '../services/player_ui_settings_service.dart';
 import '../services/offline_service.dart';
+import '../services/ytdlp_service.dart';
 import '../theme/app_theme.dart';
 import 'album_artwork.dart';
 import 'animated_equalizer.dart';
@@ -54,27 +55,35 @@ class SongTile extends StatelessWidget {
                   currentSongTitle.toLowerCase().trim() ==
                       song.title.toLowerCase().trim());
 
-          return ListTile(
-            contentPadding: const EdgeInsets.symmetric(
-              horizontal: 16,
-              vertical: 4,
-            ),
-            leading: _buildLeading(context, isCurrentSong),
-            title: Text(
-              song.title,
-              style: theme.textTheme.bodyLarge?.copyWith(
-                color:
-                    isCurrentSong ? Theme.of(context).colorScheme.primary : null,
-                fontWeight: isCurrentSong ? FontWeight.w600 : FontWeight.normal,
+          return Listener(
+            behavior: HitTestBehavior.translucent,
+            onPointerDown: (_) {
+              if (!song.isLocal) {
+                YtDlpService().warmUpStreamCache(song.id);
+              }
+            },
+            child: ListTile(
+              contentPadding: const EdgeInsets.symmetric(
+                horizontal: 16,
+                vertical: 4,
               ),
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
+              leading: _buildLeading(context, isCurrentSong),
+              title: Text(
+                song.title,
+                style: theme.textTheme.bodyLarge?.copyWith(
+                  color:
+                      isCurrentSong ? Theme.of(context).colorScheme.primary : null,
+                  fontWeight: isCurrentSong ? FontWeight.w600 : FontWeight.normal,
+                ),
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+              ),
+              subtitle:
+                  showArtist || showAlbum ? _buildSubtitleWidget(theme) : null,
+              trailing: _buildTrailing(context),
+              onTap: onTap ?? () => _playSong(context),
+              onLongPress: onLongPress ?? () => _showOptions(context),
             ),
-            subtitle:
-                showArtist || showAlbum ? _buildSubtitleWidget(theme) : null,
-            trailing: _buildTrailing(context),
-            onTap: onTap ?? () => _playSong(context),
-            onLongPress: onLongPress ?? () => _showOptions(context),
           );
         },
       ),

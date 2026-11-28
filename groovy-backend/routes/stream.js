@@ -8,6 +8,43 @@ const { spawn } = require('child_process');
 const streamCache = new Map();
 const STREAM_CACHE_TTL = 5.5 * 60 * 60 * 1000; // 5.5 hours
 const MAX_CACHE_ENTRIES = 3000;
+const CACHE_FILE = path.resolve(__dirname, '../temp_downloads/stream_cache.json');
+let cacheSaveTimer = null;
+
+function scheduleCacheSave() {
+  if (cacheSaveTimer) return;
+  cacheSaveTimer = setTimeout(() => {
+    cacheSaveTimer = null;
+    try {
+      const dir = path.dirname(CACHE_FILE);
+      if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+      const now = Date.now();
+      const entries = [];
+      for (const [k, v] of streamCache.entries()) {
+        if (now - v.ts < STREAM_CACHE_TTL && v.data?.url && !isStreamUrlExpired(v.data.url)) {
+          entries.push([k, v]);
+        }
+      }
+      fs.writeFile(CACHE_FILE, JSON.stringify(entries), () => {});
+    } catch (_) {}
+  }, 10000);
+}
+
+function loadStreamCacheFromDisk() {
+  try {
+    if (!fs.existsSync(CACHE_FILE)) return;
+    const raw = fs.readFileSync(CACHE_FILE, 'utf8');
+    const entries = JSON.parse(raw);
+    if (!Array.isArray(entries)) return;
+    const now = Date.now();
+    for (const [k, v] of entries) {
+      if (v && now - v.ts < STREAM_CACHE_TTL && v.data?.url && !isStreamUrlExpired(v.data.url)) {
+        streamCache.set(k, v);
+      }
+    }
+    console.log(`[StreamCache] Loaded ${streamCache.size} warm streams from disk`);
+  } catch (_) {}
+}
 
 function setStreamCache(key, data) {
   if (streamCache.size >= MAX_CACHE_ENTRIES) {
@@ -15,6 +52,7 @@ function setStreamCache(key, data) {
     if (oldestKey !== undefined) streamCache.delete(oldestKey);
   }
   streamCache.set(key, { ts: Date.now(), data });
+  scheduleCacheSave();
 }
 
 function isStreamUrlExpired(url) {
@@ -68,6 +106,7 @@ function getCookiesPath() {
 }
 
 const cookiesPath = getCookiesPath();
+loadStreamCacheFromDisk();
 
 /**
  * Clean ID helper
