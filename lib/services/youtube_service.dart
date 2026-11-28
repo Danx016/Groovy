@@ -483,29 +483,31 @@ class YoutubeService {
       );
     }
 
-    // 2. FAST PATH: Only query Oracle Cloud directly with title/artist when song.id is NOT
-    // already an 11-char YouTube video ID (e.g. Deezer dz_...). For 11-char IDs,
-    // resolveStreamInfo() already races Cloud + FastDart in parallel without double-calling.
+    // 2. FAST PATH: Resolve stream info directly (0ms if cached, ~40-125ms on Cloud hit)
+    // and hand the direct CDN URI to the native player (libmpv / ExoPlayer / AVPlayer)
+    // instead of proxying every byte through Dart's StreamAudioSource.
     final rawCleanId = song.id.replaceFirst('ytmusic://', '').replaceFirst('yt_', '').trim();
     final isDirectYtId = RegExp(r'^[a-zA-Z0-9_-]{11}$').hasMatch(rawCleanId);
-    if (song.isLocal != true && !isDirectYtId) {
+    if (song.isLocal != true) {
       try {
-        final cloudInfo = await _ytdlp.queryCloudStreamEndpoint(
-          song.id,
-          title: song.title,
-          artist: song.artist,
-        );
-        if (cloudInfo != null && cloudInfo.url.isNotEmpty) {
-          debugPrint('[YouTube] ⚡ Playing "${song.title}" directly via Oracle Cloud Fast-Stream: ${cloudInfo.url.substring(0, (cloudInfo.url.length > 50 ? 50 : cloudInfo.url.length))}...');
+        final streamInfo = isDirectYtId
+            ? await _ytdlp.resolveStreamInfo(rawCleanId)
+            : await _ytdlp.queryCloudStreamEndpoint(
+                song.id,
+                title: song.title,
+                artist: song.artist,
+              );
+        if (streamInfo != null && streamInfo.url.isNotEmpty) {
+          debugPrint('[YouTube] ⚡ Direct native stream for "${song.title}" (${streamInfo.ext})');
           if (!kIsWeb && (Platform.isWindows || Platform.isLinux || Platform.isMacOS)) {
             return AudioSource.uri(
-              Uri.parse(cloudInfo.url),
+              Uri.parse(streamInfo.url),
               tag: song.id,
             );
           } else {
             return AudioSource.uri(
-              Uri.parse(cloudInfo.url),
-              headers: cloudInfo.headers.isNotEmpty ? cloudInfo.headers : null,
+              Uri.parse(streamInfo.url),
+              headers: streamInfo.headers.isNotEmpty ? streamInfo.headers : null,
               tag: song.id,
             );
           }

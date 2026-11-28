@@ -6,13 +6,13 @@ import 'package:cached_network_image/cached_network_image.dart';
 class ImageCacheConfig {
   static void configure() {
     if (!kIsWeb && (Platform.isAndroid || Platform.isIOS)) {
-      // Mobile: Keep memory bounded to 80 MB & 150 images to prevent Android LMK Out-Of-Memory (OOM) crashes
-      PaintingBinding.instance.imageCache.maximumSize = 150;
-      PaintingBinding.instance.imageCache.maximumSizeBytes = 80 << 20; // 80 MB
+      // Mobile: 250 images & 120 MB for smooth 120Hz scrolling without re-decoding covers
+      PaintingBinding.instance.imageCache.maximumSize = 250;
+      PaintingBinding.instance.imageCache.maximumSizeBytes = 120 << 20; // 120 MB
     } else {
-      // Desktop: 150 MB & 400 images
-      PaintingBinding.instance.imageCache.maximumSize = 400;
-      PaintingBinding.instance.imageCache.maximumSizeBytes = 150 << 20; // 150 MB
+      // Desktop: 600 images & 200 MB
+      PaintingBinding.instance.imageCache.maximumSize = 600;
+      PaintingBinding.instance.imageCache.maximumSizeBytes = 200 << 20; // 200 MB
     }
   }
 }

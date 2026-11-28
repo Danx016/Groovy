@@ -1506,7 +1506,7 @@ class PlayerProvider extends ChangeNotifier with WidgetsBindingObserver {
     _lastPolledPosition = null;
     Duration? lastSystemUpdate;
     _windowsPositionTimer = Timer.periodic(
-      const Duration(milliseconds: 200),
+      const Duration(milliseconds: 50),
       (_) {
         if (!_isPlaying || _isRenderingRemotely) {
           _windowsPositionTimer?.cancel();
