@@ -133,13 +133,17 @@ class _NowPlayingScreenState extends State<NowPlayingScreen> {
     return false;
   }
 
-  ImageProvider _resolveImageProvider(Song? song, YoutubeService youtubeService) {
+  ImageProvider _resolveImageProvider(
+    Song? song,
+    YoutubeService youtubeService, {
+    bool useResolvedUrl = true,
+  }) {
     if (song == null) {
       return const AssetImage('assets/default_cover.png');
     }
 
     // 1. Check if PlayerProvider resolved an artwork URL (from disk cache or directUrl)
-    final resolvedUrl = _playerProvider?.resolvedArtworkUrl;
+    final resolvedUrl = useResolvedUrl ? _playerProvider?.resolvedArtworkUrl : null;
     if (resolvedUrl != null && resolvedUrl.isNotEmpty) {
       if (_isLocalFilePath(resolvedUrl)) {
         try {
@@ -323,6 +327,38 @@ class _NowPlayingScreenState extends State<NowPlayingScreen> {
           if (mounted) _fetchLyrics();
         });
       }
+
+      if (isSongChange) {
+        Future.delayed(const Duration(milliseconds: 500), () {
+          if (mounted) _precacheAdjacentCovers();
+        });
+      }
+    }
+  }
+
+  /// Pre-loads and decodes the next 2 and previous 1 song covers into Flutter's ImageCache
+  /// (plus next song's palette) so skipping Next/Previous shows the cover in 0 ms.
+  void _precacheAdjacentCovers() {
+    if (!mounted || _playerProvider == null) return;
+    final queue = _playerProvider!.queue;
+    final idx = _playerProvider!.currentIndex;
+    if (queue.isEmpty || idx < 0) return;
+
+    final youtubeService = Provider.of<YoutubeService>(context, listen: false);
+    final indices = <int>[
+      if (idx + 1 < queue.length) idx + 1,
+      if (idx - 1 >= 0) idx - 1,
+      if (idx + 2 < queue.length) idx + 2,
+    ];
+
+    for (final i in indices) {
+      final adjSong = queue[i];
+      final prov = _resolveImageProvider(adjSong, youtubeService, useResolvedUrl: false);
+      unawaited(precacheImage(prov, context).then((_) {
+        if (i == idx + 1 && PaletteService.getCachedColors(adjSong.id) == null) {
+          PaletteService.extractColors(prov, adjSong.id).catchError((_) => PaletteService.defaultPalette);
+        }
+      }).catchError((_) {}));
     }
   }
 

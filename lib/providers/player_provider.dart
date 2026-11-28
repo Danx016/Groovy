@@ -1720,7 +1720,7 @@ class PlayerProvider extends ChangeNotifier with WidgetsBindingObserver {
     unawaited(() async {
       try {
         final startIndex = (_currentIndex + 1).clamp(0, _queue.length);
-        final upcoming = _queue.skip(startIndex).take(4).toList();
+        final upcoming = _queue.skip(startIndex).take(2).toList();
         for (final queuedSong in upcoming) {
           if (queuedSong.isLocal == true) continue;
           final cleanId = queuedSong.id
@@ -1738,8 +1738,8 @@ class PlayerProvider extends ChangeNotifier with WidgetsBindingObserver {
               artist: queuedSong.artist,
             ));
           }
-          // Yield slightly so UI and playback threads remain 100% responsive
-          await Future.delayed(const Duration(milliseconds: 200));
+          // Yield generously so UI and playback threads remain 100% responsive
+          await Future.delayed(const Duration(milliseconds: 500));
         }
       } finally {
         _isPreResolvingQueue = false;
@@ -2689,7 +2689,6 @@ class PlayerProvider extends ChangeNotifier with WidgetsBindingObserver {
       if (_currentIndex == -1) _currentIndex = 0;
       _shuffleHistory.clear();
       _shuffleForwardHistory.clear();
-      _preResolveUpcomingQueue();
     } else if (_queue.isEmpty || !_queue.any((s) => s.id == song.id)) {
       _queue = [song];
       _currentIndex = 0;
@@ -2771,15 +2770,6 @@ class PlayerProvider extends ChangeNotifier with WidgetsBindingObserver {
           }
           return id;
         }).catchError((_) => '');
-      }
-    }
-
-    // Warm up the upcoming track in the queue immediately in background for instant (0ms) future transitions
-    final upcomingSong = _getNextSongToPreload();
-    if (upcomingSong != null && upcomingSong.id != song.id && upcomingSong.isLocal != true) {
-      final cleanUpcoming = upcomingSong.id.replaceFirst('ytmusic://', '').replaceFirst('yt_', '').trim();
-      if (RegExp(r'^[a-zA-Z0-9_-]{11}$').hasMatch(cleanUpcoming)) {
-        YtDlpService().warmUpStreamCache(cleanUpcoming);
       }
     }
 
@@ -2961,13 +2951,13 @@ class PlayerProvider extends ChangeNotifier with WidgetsBindingObserver {
           }
         }
 
-        final bool userExplicitlyPaused = _lastUserPauseTime != null &&
-            _lastUserPauseTime!.isAfter(playStartTime);
-
         if (loadedSuccessfully) {
           if (currentGen != _playGeneration) return;
-          if (userExplicitlyPaused && !forcePlay) {
+          final pausedAfterStart = _lastUserPauseTime != null &&
+              _lastUserPauseTime!.isAfter(playStartTime);
+          if (pausedAfterStart) {
             debugPrint('[Player] User explicitly paused while loading "${song.title}". Leaving paused.');
+            _isPlaying = false;
             _isLoading = false;
             _loadingWatchdogTimer?.cancel();
             notifyListeners();
@@ -2984,6 +2974,15 @@ class PlayerProvider extends ChangeNotifier with WidgetsBindingObserver {
             await _audioPlayer.play();
           } catch (e) {
             debugPrint('[Player] Error during play(): $e');
+          }
+          if (currentGen != _playGeneration) return;
+          if (_lastUserPauseTime != null && _lastUserPauseTime!.isAfter(playStartTime)) {
+            _isPlaying = false;
+            _isLoading = false;
+            _loadingWatchdogTimer?.cancel();
+            unawaited(_audioPlayer.pause().catchError((_) {}));
+            notifyListeners();
+            return;
           }
           _isPlaying = true;
           _isLoading = false;
@@ -3015,13 +3014,16 @@ class PlayerProvider extends ChangeNotifier with WidgetsBindingObserver {
             }
           });
 
-          // Instant Preload: aggressively prepare the next track immediately
-          final nextSongToPreload = _getNextSongToPreload();
-          if (nextSongToPreload != null && nextSongToPreload.id != _currentSong?.id) {
-            _lastPreloadedSongId = nextSongToPreload.id;
-            _preloadSong(nextSongToPreload);
-          }
-          _preResolveUpcomingQueue();
+          // Instant Preload: prepare next track after playback settles so UI never stutters
+          Future.delayed(const Duration(seconds: 2), () {
+            if (currentGen != _playGeneration || !_isPlaying || _isDisposed) return;
+            final nextSongToPreload = _getNextSongToPreload();
+            if (nextSongToPreload != null && nextSongToPreload.id != _currentSong?.id) {
+              _lastPreloadedSongId = nextSongToPreload.id;
+              _preloadSong(nextSongToPreload);
+            }
+            _preResolveUpcomingQueue();
+          });
 
           // Background auto-cache on Desktop for subsequent 0ms instant plays from disk.
           // Defer by 3s so initial libmpv audio buffering gets full network bandwidth.
@@ -3081,8 +3083,9 @@ class PlayerProvider extends ChangeNotifier with WidgetsBindingObserver {
           }
           if (currentGen != _playGeneration) return;
 
-          if (userExplicitlyPaused && !forcePlay) {
+          if (_lastUserPauseTime != null && _lastUserPauseTime!.isAfter(playStartTime)) {
             debugPrint('[Player] User explicitly paused while loading "${song.title}". Leaving paused.');
+            _isPlaying = false;
             _isLoading = false;
             _loadingWatchdogTimer?.cancel();
             notifyListeners();
@@ -3592,7 +3595,7 @@ class PlayerProvider extends ChangeNotifier with WidgetsBindingObserver {
     if (_togglePending) return;
     _togglePending = true;
     try {
-      if (_isPlaying) {
+      if (_isPlaying || (!_isRenderingRemotely && _audioPlayer.playing)) {
         await pause();
       } else {
         await play();
