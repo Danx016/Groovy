@@ -5,6 +5,15 @@ All notable changes to Groovy will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.2.6] - 2026-11-28
+
+### Fixed & Optimized
+- **Animaciones Fluidas Sin Tirones (Android y Windows)**:
+  - Aislamiento GPU de la carátula y su sombra dentro de `AnimatedScale` (`RepaintBoundary`) manteniendo intacta la animación.
+  - Diferimiento de extracción de colores (`PaletteGenerator`), búsqueda de letras y escrituras en SQLite/cola (`compute` para `jsonEncode`) fuera de los frames de transición.
+- **Servidor Cloud de Streams**:
+  - Actualización de `yt-dlp` a `2026.11.23` y corrección de parámetros Innertube en `stream.js` (respuestas cacheadas en ~118–298 ms).
+
 ## [2.2.5] - 2026-11-28
 
 ### Added & Optimized
