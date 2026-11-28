@@ -138,23 +138,29 @@ class _SearchScreenState extends State<SearchScreen> {
       return;
     }
 
-    // Instant local match (0ms latency)
-    final libraryProvider = Provider.of<LibraryProvider>(
-      context,
-      listen: false,
-    );
-    final instantLocal = libraryProvider.searchLocal(value);
+    // Instant local match (0ms latency) only for 2+ chars to avoid 1-char full-library scans on every keystroke
+    if (clean.length >= 2) {
+      final libraryProvider = Provider.of<LibraryProvider>(
+        context,
+        listen: false,
+      );
+      final instantLocal = libraryProvider.searchLocal(value);
+      setState(() {
+        _query = value;
+        if (instantLocal.songs.isNotEmpty || instantLocal.artists.isNotEmpty || instantLocal.albums.isNotEmpty) {
+          _searchResult = instantLocal;
+        }
+        _isSearching = true;
+      });
+    } else if (!_isSearching || _query != value) {
+      setState(() {
+        _query = value;
+        _isSearching = true;
+      });
+    }
 
-    setState(() {
-      _query = value;
-      if (instantLocal.songs.isNotEmpty || instantLocal.artists.isNotEmpty || instantLocal.albums.isNotEmpty) {
-        _searchResult = instantLocal;
-      }
-      _isSearching = true; // Immediate feedback that live search is working
-    });
-
-    // Snappy debounced online search (180ms)
-    _debounceTimer = Timer(const Duration(milliseconds: 180), () {
+    // Debounced online search (300ms) so typing stays 60/120fps without firing redundant requests
+    _debounceTimer = Timer(const Duration(milliseconds: 300), () {
       if (!mounted || _searchController.text.trim() != value.trim()) return;
       if (_liveSearch) {
         _search(value);
@@ -214,11 +220,15 @@ class _SearchScreenState extends State<SearchScreen> {
           _searchResult = result;
           _isSearching = false;
         });
-        for (final s in result.songs.take(5)) {
-          if (!s.isLocal) {
-            YtDlpService().warmUpStreamCache(s.id);
+        // Defer stream warm-up slightly so scrolling/rendering search results never stutters
+        Future.delayed(const Duration(milliseconds: 350), () {
+          if (!mounted || requestId != _searchRequestId) return;
+          for (final s in result.songs.take(2)) {
+            if (!s.isLocal) {
+              YtDlpService().warmUpStreamCache(s.id);
+            }
           }
-        }
+        });
       }
     } catch (e) {
       if (mounted && requestId == _searchRequestId) {
@@ -479,7 +489,7 @@ class _SearchScreenState extends State<SearchScreen> {
 
   List<Widget> _buildSliverSearchResults(bool isDark, Color primaryColor) {
     final result = _searchResult!;
-    final libraryProvider = Provider.of<LibraryProvider>(context);
+    final libraryProvider = Provider.of<LibraryProvider>(context, listen: false);
     final player = Provider.of<PlayerProvider>(context, listen: false);
 
     // Combine all songs (already ranked by relevance) with strict deduplication

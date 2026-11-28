@@ -1114,31 +1114,36 @@ class LibraryProvider extends ChangeNotifier {
     try {
       final ytResults = await _youtubeService.search(query, songCount: songCount);
 
-      // Merge online songs and local songs intelligently
-      final allCandidateSongs = <Song>[];
-      final seenIds = <String>{};
+      // Merge online songs and local songs intelligently.
+      // If there are no local matches, skip re-scoring since YoutubeService.search already ranked ytResults.songs.
+      final List<Song> finalSongs;
+      if (localResult.songs.isEmpty) {
+        finalSongs = ytResults.songs.take(songCount).toList();
+      } else {
+        final allCandidateSongs = <Song>[];
+        final seenIds = <String>{};
 
-      for (final s in ytResults.songs) {
-        if (seenIds.add(s.id)) allCandidateSongs.add(s);
+        for (final s in ytResults.songs) {
+          if (seenIds.add(s.id)) allCandidateSongs.add(s);
+        }
+        for (final s in localResult.songs) {
+          if (seenIds.add(s.id)) allCandidateSongs.add(s);
+        }
+
+        final songScoreMap = <String, int>{};
+        for (int i = 0; i < allCandidateSongs.length; i++) {
+          final s = allCandidateSongs[i];
+          songScoreMap[s.id] = _youtubeService.scoreSongRelevance(s, query, originalIndex: i);
+        }
+
+        allCandidateSongs.sort((a, b) {
+          final scoreA = songScoreMap[a.id] ?? 0;
+          final scoreB = songScoreMap[b.id] ?? 0;
+          return scoreB.compareTo(scoreA);
+        });
+
+        finalSongs = allCandidateSongs.take(songCount).toList();
       }
-      for (final s in localResult.songs) {
-        if (seenIds.add(s.id)) allCandidateSongs.add(s);
-      }
-
-      // Re-sort the combined candidate list by relevance so the best match is ALWAYS on top
-      final songScoreMap = <String, int>{};
-      for (int i = 0; i < allCandidateSongs.length; i++) {
-        final s = allCandidateSongs[i];
-        songScoreMap[s.id] = _youtubeService.scoreSongRelevance(s, query, originalIndex: i);
-      }
-
-      allCandidateSongs.sort((a, b) {
-        final scoreA = songScoreMap[a.id] ?? 0;
-        final scoreB = songScoreMap[b.id] ?? 0;
-        return scoreB.compareTo(scoreA);
-      });
-
-      final finalSongs = allCandidateSongs.take(songCount).toList();
 
       return SearchResult(
         artists: ytResults.artists.isNotEmpty
@@ -1167,8 +1172,9 @@ class LibraryProvider extends ChangeNotifier {
         )
         .toList();
 
-    // Sort local matches by relevance using Schwartzian transform (score each once)
+    // Sort local matches by relevance using Schwartzian transform (capped at 50 to avoid UI jank on large libraries)
     final scoredSongs = songs
+        .take(50)
         .map((s) => (song: s, score: _youtubeService.scoreSongRelevance(s, query)))
         .toList();
     scoredSongs.sort((a, b) => b.score.compareTo(a.score));

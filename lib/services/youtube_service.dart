@@ -315,21 +315,28 @@ class YoutubeService {
   /// Pre-resolves and warms up stream URLs for the first [count] non-local songs in a list
   /// (Album, Playlist, Home) so tapping any track starts nearly instantaneously.
   void warmUpSongList(Iterable<Song> songs, {int count = 4}) {
+    final batchIds = <String>[];
     int warmed = 0;
     for (final s in songs) {
-      if (warmed >= count) break;
       if (s.isLocal) continue;
-      warmed++;
       final cleanId = s.id.replaceFirst('ytmusic://', '').replaceFirst('yt_', '').trim();
       if (RegExp(r'^[a-zA-Z0-9_-]{11}$').hasMatch(cleanId)) {
-        _ytdlp.warmUpStreamCache(cleanId);
-      } else {
+        batchIds.add(cleanId);
+        if (warmed < count) {
+          _ytdlp.warmUpStreamCache(cleanId);
+        }
+      } else if (warmed < count) {
         unawaited(resolveVideoIdForSong(s).then((id) {
           if (id.isNotEmpty && RegExp(r'^[a-zA-Z0-9_-]{11}$').hasMatch(id)) {
             _ytdlp.warmUpStreamCache(id);
           }
         }).catchError((_) {}));
       }
+      warmed++;
+      if (batchIds.length >= 6 && warmed >= count) break;
+    }
+    if (batchIds.isNotEmpty) {
+      _ytdlp.prewarmCloudBatch(batchIds);
     }
   }
 
@@ -1012,17 +1019,29 @@ class YoutubeService {
 
   // ── Search ────────────────────────────────────────────────────────────────
 
+  static final RegExp _reA = RegExp(r'[áàäâ]');
+  static final RegExp _reE = RegExp(r'[éèëê]');
+  static final RegExp _reI = RegExp(r'[íìïî]');
+  static final RegExp _reO = RegExp(r'[óòöô]');
+  static final RegExp _reU = RegExp(r'[úùüû]');
+  static final RegExp _reN = RegExp(r'[ñ]');
+  static final RegExp _reNonWord = RegExp(r'[^\w\s]');
+  static final RegExp _reSpaces = RegExp(r'\s+');
+  static final RegExp _reParensTags = RegExp(r'\((official|video|audio|lyrics|letra|videoclip|hd|4k|visualizer|en vivo|live)[^)]*\)', caseSensitive: false);
+  static final RegExp _reBracketsTags = RegExp(r'\[(official|video|audio|lyrics|letra|videoclip|hd|4k|visualizer|en vivo|live)[^\]]*\]', caseSensitive: false);
+  static final RegExp _reFeatTags = RegExp(r'(\bft\.?|\bfeat\.?).*$', caseSensitive: false);
+
   static String _normalize(String input) {
     var s = input.toLowerCase().trim();
     s = s
-        .replaceAll(RegExp(r'[áàäâ]'), 'a')
-        .replaceAll(RegExp(r'[éèëê]'), 'e')
-        .replaceAll(RegExp(r'[íìïî]'), 'i')
-        .replaceAll(RegExp(r'[óòöô]'), 'o')
-        .replaceAll(RegExp(r'[úùüû]'), 'u')
-        .replaceAll(RegExp(r'[ñ]'), 'n');
-    s = s.replaceAll(RegExp(r'[^\w\s]'), ' ');
-    return s.replaceAll(RegExp(r'\s+'), ' ').trim();
+        .replaceAll(_reA, 'a')
+        .replaceAll(_reE, 'e')
+        .replaceAll(_reI, 'i')
+        .replaceAll(_reO, 'o')
+        .replaceAll(_reU, 'u')
+        .replaceAll(_reN, 'n');
+    s = s.replaceAll(_reNonWord, ' ');
+    return s.replaceAll(_reSpaces, ' ').trim();
   }
 
   // Tracks IDs confirmed to come from official YouTube Music Innertube catalog
@@ -1040,9 +1059,9 @@ class YoutubeService {
   static String _stripTitleTags(String title) {
     return _normalize(
       title
-          .replaceAll(RegExp(r'\((official|video|audio|lyrics|letra|videoclip|hd|4k|visualizer|en vivo|live)[^)]*\)', caseSensitive: false), '')
-          .replaceAll(RegExp(r'\[(official|video|audio|lyrics|letra|videoclip|hd|4k|visualizer|en vivo|live)[^\]]*\]', caseSensitive: false), '')
-          .replaceAll(RegExp(r'(\bft\.?|\bfeat\.?).*$', caseSensitive: false), ''),
+          .replaceAll(_reParensTags, '')
+          .replaceAll(_reBracketsTags, '')
+          .replaceAll(_reFeatTags, ''),
     );
   }
 
@@ -1631,6 +1650,9 @@ class YoutubeService {
       albums.sort((a, b) => scoreAlbumRelevance(b, query).compareTo(scoreAlbumRelevance(a, query)));
 
       final finalSongs = candidateSongs.take(songCount).toList();
+      if (finalSongs.isNotEmpty) {
+        _ytdlp.prewarmCloudBatch(finalSongs.take(6).map((s) => s.id).toList());
+      }
 
       final res = SearchResult(
         artists: artists.take(artistCount).toList(),

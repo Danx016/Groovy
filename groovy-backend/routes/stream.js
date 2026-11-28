@@ -444,6 +444,48 @@ router.get('/resolve', async (req, res) => {
 });
 
 /**
+ * POST /api/stream/prewarm
+ * Fire-and-forget batch pre-warming of up to 8 video IDs in the background
+ */
+router.post('/prewarm', (req, res) => {
+  const rawIds = Array.isArray(req.body?.ids) ? req.body.ids : [];
+  const validIds = rawIds
+    .map((id) => cleanVideoId(id))
+    .filter((id) => /^[a-zA-Z0-9_-]{11}$/.test(id))
+    .slice(0, 8);
+
+  res.status(202).json({ success: true, queued: validIds.length });
+
+  if (validIds.length === 0) return;
+
+  // Process up to 2 concurrently in background so CPU/yt-dlp isn't overloaded
+  (async () => {
+    const queue = validIds.filter((id) => {
+      const c = streamCache.get(id);
+      return !c || Date.now() - c.ts >= STREAM_CACHE_TTL || isStreamUrlExpired(c.data?.url);
+    });
+    const workers = Array.from({ length: Math.min(2, queue.length) }, async () => {
+      while (queue.length > 0) {
+        const vid = queue.shift();
+        if (!vid || inFlight.has(vid)) continue;
+        try {
+          const p = extractFastOrYtDlp(vid).then((info) => {
+            setStreamCache(vid, info);
+            return info;
+          });
+          inFlight.set(vid, p);
+          await p;
+        } catch (_) {
+        } finally {
+          inFlight.delete(vid);
+        }
+      }
+    });
+    await Promise.all(workers);
+  })();
+});
+
+/**
  * GET /api/stream/health
  */
 router.get('/health', (req, res) => {
