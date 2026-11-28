@@ -104,12 +104,12 @@ class AlbumArtView extends StatelessWidget {
       ),
     );
 
-    return RepaintBoundary(
-      child: AnimatedScale(
-        scale: isPlaying ? 1.0 : 0.88,
-        duration: const Duration(milliseconds: 350),
-        curve: const Cubic(0.22, 1.0, 0.36, 1.0),
-        alignment: Alignment.center,
+    return AnimatedScale(
+      scale: isPlaying ? 1.0 : 0.88,
+      duration: const Duration(milliseconds: 350),
+      curve: const Cubic(0.22, 1.0, 0.36, 1.0),
+      alignment: Alignment.center,
+      child: RepaintBoundary(
         child: imageWidget,
       ),
     );

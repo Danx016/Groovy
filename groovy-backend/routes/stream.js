@@ -109,7 +109,7 @@ async function resolveVideoId(songId, title, artist) {
         },
       },
       query: query,
-      params: 'Eg-KAQwIABAAGAAgACgAMABqChAGMAVCAggCUAEYAA%3D%3D',
+      params: 'EgWKAQIIAWoKEAUQAxAEEAkQBQ==',
     });
 
     const controller = new AbortController();

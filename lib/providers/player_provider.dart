@@ -310,7 +310,10 @@ class PlayerProvider extends ChangeNotifier with WidgetsBindingObserver {
       _prefs ??= await SharedPreferences.getInstance();
       if (_prefs == null) return;
       final queueJson = _queue.map((s) => s.toJson()).toList();
-      await _prefs!.setString(_keyQueue, jsonEncode(queueJson));
+      final encodedQueue = queueJson.length > 20
+          ? await compute(jsonEncode, queueJson)
+          : jsonEncode(queueJson);
+      await _prefs!.setString(_keyQueue, encodedQueue);
       await _prefs!.setInt(_keyQueueIndex, _currentIndex);
       await _prefs!.setString(_keyQueueSongId, _currentSong?.id ?? '');
       await _prefs!.setInt(_keyQueuePosition, _position.inMilliseconds);
@@ -2721,9 +2724,14 @@ class PlayerProvider extends ChangeNotifier with WidgetsBindingObserver {
     if (!isRetry) {
       _hasRetriedCurrentPlay = false;
     }
-    _recordSongPlayback(song);
     notifyListeners();
-    _saveQueueState();
+    // Defer DB/storage writes slightly so transition animation frames stay completely smooth
+    Future.delayed(const Duration(milliseconds: 350), () {
+      if (currentGen == _playGeneration && !_isDisposed) {
+        _recordSongPlayback(song);
+        _saveQueueState();
+      }
+    });
 
     // Arm self-healing watchdog timer to ensure player never hangs in loading state
     _loadingWatchdogTimer?.cancel();
