@@ -1720,7 +1720,7 @@ class PlayerProvider extends ChangeNotifier with WidgetsBindingObserver {
     unawaited(() async {
       try {
         final startIndex = (_currentIndex + 1).clamp(0, _queue.length);
-        final upcoming = _queue.skip(startIndex).take(2).toList();
+        final upcoming = _queue.skip(startIndex).take(3).toList();
         for (final queuedSong in upcoming) {
           if (queuedSong.isLocal == true) continue;
           final cleanId = queuedSong.id
@@ -1739,7 +1739,7 @@ class PlayerProvider extends ChangeNotifier with WidgetsBindingObserver {
             ));
           }
           // Yield generously so UI and playback threads remain 100% responsive
-          await Future.delayed(const Duration(milliseconds: 500));
+          await Future.delayed(const Duration(milliseconds: 250));
         }
       } finally {
         _isPreResolvingQueue = false;
@@ -2965,7 +2965,8 @@ class PlayerProvider extends ChangeNotifier with WidgetsBindingObserver {
                 .timeout(const Duration(seconds: 18));
             loadedSuccessfully = true;
           } catch (sourceErr) {
-            debugPrint('[Player] Primary youtubeSource error ($sourceErr), trying direct stream fallback...');
+            debugPrint('[Player] Primary youtubeSource error ($sourceErr), invalidating cache & trying fresh stream fallback...');
+            YtDlpService().invalidateCache(song.id);
             if (currentGen != _playGeneration) return;
           }
         }
@@ -3033,8 +3034,19 @@ class PlayerProvider extends ChangeNotifier with WidgetsBindingObserver {
             }
           });
 
-          // Instant Preload: prepare next track after playback settles so UI never stutters
-          Future.delayed(const Duration(seconds: 2), () {
+          // Instant Preload: batch-warm next 6 queue tracks & prepare next track immediately after playback starts
+          if (_queue.length > 1) {
+            final batchIds = _queue
+                .skip((_currentIndex + 1).clamp(0, _queue.length))
+                .take(6)
+                .where((s) => s.isLocal != true)
+                .map((s) => s.id)
+                .toList();
+            if (batchIds.isNotEmpty) {
+              YtDlpService().prewarmCloudBatch(batchIds);
+            }
+          }
+          Future.delayed(const Duration(milliseconds: 600), () {
             if (currentGen != _playGeneration || !_isPlaying || _isDisposed) return;
             final nextSongToPreload = _getNextSongToPreload();
             if (nextSongToPreload != null && nextSongToPreload.id != _currentSong?.id) {
@@ -3073,7 +3085,7 @@ class PlayerProvider extends ChangeNotifier with WidgetsBindingObserver {
             if (offlinePath != null) {
               playUrl = 'file://$offlinePath';
             } else {
-              final streamInfo = await _youtubeService.resolveStreamInfoAsync(song);
+              final streamInfo = await _youtubeService.resolveStreamInfoAsync(song, forceRefresh: true);
               playUrl = streamInfo.url;
               headers = streamInfo.headers;
             }

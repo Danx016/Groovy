@@ -820,6 +820,7 @@ class GroovyConnectService extends ChangeNotifier {
 
   /// Discovers other Groovy devices via local Wi-Fi UDP broadcast and Cloud API.
   Future<void> discover({String? authToken}) async {
+    if (_isDiscovering) return;
     if (authToken != null) _cachedAuthToken = authToken;
     _isDiscovering = true;
     notifyListeners();

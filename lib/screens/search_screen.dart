@@ -7,6 +7,7 @@ import '../providers/player_provider.dart';
 import '../services/youtube_service.dart';
 import '../services/ytdlp_service.dart';
 import '../services/recent_searches_service.dart';
+import '../services/recommendation_service.dart';
 import '../theme/app_theme.dart';
 import '../utils/navigation_helper.dart';
 import '../utils/song_title_utils.dart';
@@ -216,6 +217,10 @@ class _SearchScreenState extends State<SearchScreen> {
         }
         _memorySearchCache[cacheKey] = result;
 
+        if (!result.isEmpty) {
+          RecommendationService().trackSearchQuery(cleanQ);
+        }
+
         setState(() {
           _searchResult = result;
           _isSearching = false;
@@ -411,6 +416,9 @@ class _SearchScreenState extends State<SearchScreen> {
                   SliverToBoxAdapter(
                     child: _buildRecentSearchesSection(context, recentSearches, isDark, primaryColor),
                   ),
+                SliverToBoxAdapter(
+                  child: _buildAdaptiveSuggestionsSection(isDark, primaryColor),
+                ),
               ],
               const SliverToBoxAdapter(
                 child: SizedBox(height: 120),
@@ -1038,6 +1046,68 @@ class _SearchScreenState extends State<SearchScreen> {
                 ),
               ),
             ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildAdaptiveSuggestionsSection(bool isDark, Color primaryColor) {
+    final chips = RecommendationService().getAdaptiveSearchChips(limit: 10);
+    if (chips.isEmpty) return const SizedBox.shrink();
+
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 16, 16, 8),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Icon(
+                CupertinoIcons.sparkles,
+                size: 16,
+                color: primaryColor,
+              ),
+              const SizedBox(width: 6),
+              Text(
+                'Adaptado a ti',
+                style: TextStyle(
+                  fontSize: 16,
+                  fontWeight: FontWeight.bold,
+                  letterSpacing: -0.2,
+                  color: isDark ? Colors.white : Colors.black87,
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 12),
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            children: chips.map((chip) {
+              return ActionChip(
+                label: Text(
+                  chip,
+                  style: TextStyle(
+                    fontSize: 13.5,
+                    fontWeight: FontWeight.w500,
+                    color: isDark ? Colors.white : Colors.black87,
+                  ),
+                ),
+                backgroundColor: isDark ? const Color(0xFF242424) : const Color(0xFFE5E5EA),
+                side: BorderSide.none,
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(20),
+                ),
+                onPressed: () {
+                  _searchController.text = chip;
+                  _searchController.selection = TextSelection.fromPosition(
+                    TextPosition(offset: chip.length),
+                  );
+                  _search(chip);
+                },
+              );
+            }).toList(),
           ),
         ],
       ),

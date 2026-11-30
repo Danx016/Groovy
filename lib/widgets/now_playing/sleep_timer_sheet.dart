@@ -70,14 +70,14 @@ class _SleepTimerSheetState extends State<SleepTimerSheet> {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final isDark = theme.brightness == Brightness.dark;
-    final player = Provider.of<PlayerProvider>(context);
+    final player = Provider.of<PlayerProvider>(context, listen: false);
 
     final bgColor = isDark ? const Color(0xFF1C1C1E) : Colors.white;
     final textColor = isDark ? Colors.white : const Color(0xFF1C1C1E);
     final subtitleColor = isDark ? Colors.white60 : Colors.black54;
 
-    final remaining = player.sleepTimerRemaining;
-    final hasTimer = player.hasSleepTimer;
+    final remaining = context.select<PlayerProvider, Duration?>((p) => p.sleepTimerRemaining);
+    final hasTimer = context.select<PlayerProvider, bool>((p) => p.hasSleepTimer);
 
     return Container(
       decoration: BoxDecoration(

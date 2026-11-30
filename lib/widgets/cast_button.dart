@@ -410,10 +410,12 @@ class CastButton extends StatelessWidget {
     final isDark = Theme.of(context).brightness == Brightness.dark;
     final discoveryManager = GoogleCastDiscoveryManager.instance;
 
-    discoveryManager.startDiscovery();
-    upnpService.discover();
-
     if (!context.mounted) return;
+
+    Future.delayed(const Duration(milliseconds: 300), () {
+      discoveryManager.startDiscovery();
+      upnpService.discover();
+    });
 
     await showDialog(
       context: context,

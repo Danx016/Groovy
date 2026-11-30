@@ -573,7 +573,7 @@ class YoutubeService {
     return buildAudioSource(videoId, originalSongId: song.id);
   }
 
-  Future<YtStreamInfo> resolveStreamInfoAsync(Song song) async {
+  Future<YtStreamInfo> resolveStreamInfoAsync(Song song, {bool forceRefresh = false}) async {
     // 0. Fast-path: query Oracle Cloud with song title & artist directly
     if (song.isLocal != true) {
       try {
@@ -581,6 +581,7 @@ class YoutubeService {
           song.id,
           title: song.title,
           artist: song.artist,
+          forceRefresh: forceRefresh,
         );
         if (cloud != null && cloud.url.isNotEmpty) {
           return cloud;
@@ -592,7 +593,7 @@ class YoutubeService {
     if (videoId.isEmpty || !RegExp(r'^[a-zA-Z0-9_-]{11}$').hasMatch(videoId)) {
       throw Exception('No playable YouTube video found for "${song.title}" (${song.id})');
     }
-    return _ytdlp.resolveStreamInfo(videoId);
+    return _ytdlp.resolveStreamInfo(videoId, forceRefresh: forceRefresh);
   }
 
   Future<String> resolveStreamUrlAsync(Song song) async {
@@ -1154,6 +1155,11 @@ class YoutubeService {
     } else if (q.contains(name)) {
       score += 400;
     }
+
+    final topArtists = RecommendationService().getTopArtists(10);
+    if (topArtists.any((a) => _normalize(a) == name)) {
+      score += 120;
+    }
     return score;
   }
 
@@ -1483,6 +1489,15 @@ class YoutubeService {
       }
     }
 
+    // 10. Adaptación personalizada según gustos, artistas escuchados y búsquedas previas
+    score += RecommendationService()
+        .getPersonalizationBoost(
+          title: song.title,
+          artist: song.artist,
+          genre: song.genre,
+        )
+        .round();
+
     return score;
   }
 
@@ -1548,10 +1563,10 @@ class YoutubeService {
         }
       }
 
-      // Only fall back to general YouTube video results when official YouTube Music
-      // returned very few tracks (< 8), and deduplicate by title key as well so
-      // random reupload channels don't slip through with a different channel name.
-      if (musicSongs.length < 8) {
+      // Supplement with general YouTube results when official YouTube Music
+      // returned fewer than 30 unique tracks, deduplicating by title key as well
+      // so random reupload channels don't slip through with a different channel name.
+      if (candidateSongs.length < 30) {
         for (final s in youtubeVideos) {
           final fp = _songFingerprint(s);
           final tk = _stripTitleTags(s.title);
@@ -1651,7 +1666,8 @@ class YoutubeService {
       artists.sort((a, b) => scoreArtistRelevance(b, query).compareTo(scoreArtistRelevance(a, query)));
       albums.sort((a, b) => scoreAlbumRelevance(b, query).compareTo(scoreAlbumRelevance(a, query)));
 
-      final finalSongs = candidateSongs.take(songCount).toList();
+      final filteredCandidates = _filterOriginalTracks(candidateSongs, query: query);
+      final finalSongs = filteredCandidates.take(songCount).toList();
       if (finalSongs.isNotEmpty) {
         _ytdlp.prewarmCloudBatch(finalSongs.take(6).map((s) => s.id).toList());
       }
@@ -1677,6 +1693,105 @@ class YoutubeService {
     }
   }
 
+  static const List<String> _nonOriginalWholeWords = [
+    'cover',
+    'tributo',
+    'tribute',
+    'parodia',
+    'parody',
+    'karaoke',
+    'instrumental',
+    'pista',
+    'backing track',
+    'sin voz',
+    'playback',
+    'acapella',
+    'a capella',
+    'slowed',
+    'reverb',
+    'sped up',
+    'speed up',
+    'nightcore',
+    'bass boosted',
+    '8d audio',
+    '8d',
+    'mashup',
+    'amv',
+    'edit audio',
+    'tiktok',
+    'tik tok',
+    'enganchado',
+    'dj set',
+    'mega mix',
+    'en vivo',
+    'concierto',
+    'en directo',
+    'unplugged',
+    'live at',
+    'live from',
+    'live session',
+    'lyric video',
+    'video con letra',
+    'con letra',
+    'ai cover',
+    'ia cover',
+    'fan made',
+    'tutorial',
+    'reaccion',
+    'reaction',
+    '10 hours',
+    '1 hour',
+    'full album',
+  ];
+
+  static const List<String> _nonOriginalPrefixes = [
+    'subtitulad',
+  ];
+
+  /// Returns true if [song] looks like an original studio track rather than a
+  /// cover, karaoke, live recording, slowed/reverb, lyric video, or long mix,
+  /// unless [query] explicitly requests that variant.
+  static bool isOriginalTrack(Song song, {String query = ''}) {
+    final normQuery = _normalize(query);
+    final normTitle = _normalize(song.title);
+    final normArtist = _normalize(song.artist ?? '');
+    final combined = '$normTitle $normArtist';
+
+    for (final kw in _nonOriginalWholeWords) {
+      if (normQuery.contains(kw)) continue;
+      if (RegExp(r'\b' + RegExp.escape(kw) + r'\b').hasMatch(combined)) {
+        return false;
+      }
+    }
+
+    for (final prefix in _nonOriginalPrefixes) {
+      if (normQuery.contains(prefix)) continue;
+      if (RegExp(r'\b' + RegExp.escape(prefix)).hasMatch(combined)) {
+        return false;
+      }
+    }
+
+    final duration = song.duration;
+    if (duration != null && duration > 0) {
+      final allowsLongMix = normQuery.contains('1 hour') ||
+          normQuery.contains('10 hours') ||
+          normQuery.contains('full album') ||
+          normQuery.contains('dj set') ||
+          normQuery.contains('mega mix') ||
+          normQuery.contains('enganchado');
+      if (duration < 45 || (!allowsLongMix && duration > 720)) {
+        return false;
+      }
+    }
+
+    return true;
+  }
+
+  static List<Song> _filterOriginalTracks(List<Song> songs, {String query = ''}) {
+    final original = songs.where((s) => isOriginalTrack(s, query: query)).toList();
+    return original.isNotEmpty ? original : songs;
+  }
+
   // ── Random / Trending songs ───────────────────────────────────────────────
 
   Future<List<Song>> getRandomSongs({int size = 20, String? genre}) async {
@@ -1697,7 +1812,7 @@ class YoutubeService {
         rawResults = await _ytdlp.search('grandes exitos musica latina', limit: size);
       }
       final songs = rawResults.map(_mapDictToSong).toList();
-      return songs;
+      return _filterOriginalTracks(songs, query: query);
     } catch (e) {
       debugPrint('[YouTube] getRandomSongs error: $e');
       return [];
@@ -1783,7 +1898,10 @@ class YoutubeService {
     final limit = count ?? size ?? 50;
     try {
       final rawResults = await _ytdlp.search('$genre music hits', limit: limit + offset);
-      final songs = rawResults.map(_mapDictToSong).toList();
+      final songs = _filterOriginalTracks(
+        rawResults.map(_mapDictToSong).toList(),
+        query: genre,
+      );
       return songs.skip(offset).take(limit).toList();
     } catch (e) {
       debugPrint('[YouTube] getSongsByGenre error: $e');
@@ -1847,6 +1965,7 @@ class YoutubeService {
       List<Song> filterSongs(List<Song> raw) {
         return raw.where((s) {
           if (s.id == cleanId || s.id == videoId) return false;
+          if (!isOriginalTrack(s, query: title ?? '')) return false;
           if (!isGenreCompatible(s)) return false;
           final norm = SongTitleUtils.normalizeTitle(s.title);
           return norm.isNotEmpty && seenTitles.add(norm);
@@ -1930,7 +2049,10 @@ class YoutubeService {
       final isChannelId = channelIdOrArtistName.startsWith('UC') || channelIdOrArtistName.startsWith('FE');
       final query = isChannelId ? channelIdOrArtistName : '$channelIdOrArtistName top songs';
       final rawResults = await _ytdlp.search(query, limit: count);
-      final songs = rawResults.map(_mapDictToSong).toList();
+      final songs = _filterOriginalTracks(
+        rawResults.map(_mapDictToSong).toList(),
+        query: channelIdOrArtistName,
+      );
 
       if (!isChannelId) {
         final cleanTarget = channelIdOrArtistName.toLowerCase().trim();
