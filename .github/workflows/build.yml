@@ -87,6 +87,9 @@ jobs:
           channel: 'stable'
           cache: true
       
+      - name: Disable Swift Package Manager (use CocoaPods 16.0)
+        run: flutter config --no-enable-swift-package-manager
+
       - name: Install dependencies
         run: flutter pub get
 
@@ -157,6 +160,9 @@ jobs:
       - name: Enable Windows Desktop
         run: flutter config --enable-windows-desktop
       
+      - name: Disable Swift Package Manager (use CocoaPods 16.0)
+        run: flutter config --no-enable-swift-package-manager
+
       - name: Install dependencies
         run: flutter pub get
       
@@ -311,6 +317,9 @@ jobs:
       - name: Enable Linux Desktop
         run: flutter config --enable-linux-desktop
       
+      - name: Disable Swift Package Manager (use CocoaPods 16.0)
+        run: flutter config --no-enable-swift-package-manager
+
       - name: Install dependencies
         run: flutter pub get
       
@@ -542,6 +551,9 @@ jobs:
           flutter-version: '3.47.9'
           channel: 'stable'
           cache: true
+
+      - name: Disable Swift Package Manager (use CocoaPods 16.0)
+        run: flutter config --no-enable-swift-package-manager
 
       - name: Install dependencies
         run: flutter pub get
