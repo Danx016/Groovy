@@ -1,3 +1,5 @@
+import 'dart:io';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -97,7 +99,7 @@ class ThemeService extends ChangeNotifier {
     _accentColor = AccentColorExt.fromKey(colorKey);
     AppTheme.appleMusicRed = _accentColor.color;
 
-    _liquidGlass = prefs.getBool(_keyLiquidGlass) ?? false;
+    _liquidGlass = prefs.getBool(_keyLiquidGlass) ?? (!kIsWeb && Platform.isIOS);
   }
 
   Future<void> setThemeMode(ThemeMode mode) async {

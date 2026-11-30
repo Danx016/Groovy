@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:ui';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/cupertino.dart';
@@ -1152,30 +1153,49 @@ class _MainScreenState extends State<MainScreen> {
       ),
     ];
 
-    return Padding(
-      padding: EdgeInsets.fromLTRB(12, 4, 12, safeBottom > 0 ? safeBottom : 12),
-      child: Container(
-        height: 62,
-        decoration: BoxDecoration(
-          color: isDark
-              ? const Color(0xF018181A)
-              : const Color(0xF5FFFFFF),
-          borderRadius: BorderRadius.circular(30),
-          border: Border.all(
-            color: isDark
-                ? Colors.white.withValues(alpha: 0.12)
-                : Colors.black.withValues(alpha: 0.08),
-            width: 0.8,
+    return RepaintBoundary(
+      child: Padding(
+        padding: EdgeInsets.fromLTRB(12, 6, 12, safeBottom > 0 ? safeBottom : 12),
+        child: Container(
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(30),
+            boxShadow: [
+              BoxShadow(
+                color: Colors.black.withValues(alpha: isDark ? 0.30 : 0.12),
+                blurRadius: 20,
+                offset: const Offset(0, 6),
+              ),
+            ],
           ),
-          boxShadow: [
-            BoxShadow(
-              color: Colors.black.withValues(alpha: 0.18),
-              blurRadius: 16,
-              offset: const Offset(0, 4),
-            ),
-          ],
-        ),
-              child: Row(
+          child: ClipRRect(
+            borderRadius: BorderRadius.circular(30),
+            child: BackdropFilter(
+              filter: ImageFilter.blur(sigmaX: 24, sigmaY: 24),
+              child: Container(
+                height: 62,
+                decoration: BoxDecoration(
+                  gradient: LinearGradient(
+                    begin: Alignment.topCenter,
+                    end: Alignment.bottomCenter,
+                    colors: isDark
+                        ? [
+                            const Color(0xB82A2A2E),
+                            const Color(0xA618181B),
+                          ]
+                        : [
+                            const Color(0xCCFFFFFF),
+                            const Color(0xB3F2F2F7),
+                          ],
+                  ),
+                  borderRadius: BorderRadius.circular(30),
+                  border: Border.all(
+                    color: isDark
+                        ? Colors.white.withValues(alpha: 0.22)
+                        : Colors.white.withValues(alpha: 0.75),
+                    width: 0.9,
+                  ),
+                ),
+                child: Row(
                 children: List.generate(items.length, (idx) {
                   final item = items[idx];
                   final isSelected = _currentIndex == idx;
@@ -1242,8 +1262,12 @@ class _MainScreenState extends State<MainScreen> {
                   );
                 }),
               ),
+            ),
+          ),
+        ),
       ),
-    );
+    ),
+  );
   }
 
   Widget _buildBottomNav(BuildContext context) {
