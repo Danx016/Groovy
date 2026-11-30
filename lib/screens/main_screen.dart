@@ -281,38 +281,48 @@ class _MainScreenState extends State<MainScreen> {
 
   void _showUpdateReadyBanner(ReleaseInfo release) {
     if (!mounted) return;
+    Future<void> triggerInstall() async {
+      ScaffoldMessenger.of(context).removeCurrentSnackBar();
+      final ok = await UpdateService.installDownloadedUpdate(release);
+      if (!ok && mounted) {
+        MainScreen.showUpdateDialog(context, release);
+      }
+    }
+
     ScaffoldMessenger.of(context).removeCurrentSnackBar();
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
-        content: Row(
-          children: [
-            const Icon(CupertinoIcons.arrow_down_circle_fill, color: Color(0xFF1DB954), size: 24),
-            const SizedBox(width: 12),
-            Expanded(
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    'Groovy v${release.version} lista para instalar',
-                    style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 13.5, color: Colors.white),
-                  ),
-                  const SizedBox(height: 2),
-                  const Text(
-                    'Toca para actualizar ahora',
-                    style: TextStyle(fontSize: 11.5, color: Colors.white70),
-                  ),
-                ],
+        content: GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onTap: triggerInstall,
+          child: Row(
+            children: [
+              const Icon(CupertinoIcons.arrow_down_circle_fill, color: Color(0xFF1DB954), size: 24),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      'Groovy v${release.version} lista para instalar',
+                      style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 13.5, color: Colors.white),
+                    ),
+                    const SizedBox(height: 2),
+                    const Text(
+                      'Toca para actualizar ahora',
+                      style: TextStyle(fontSize: 11.5, color: Colors.white70),
+                    ),
+                  ],
+                ),
               ),
-            ),
-          ],
+            ],
+          ),
         ),
         action: SnackBarAction(
           label: 'Instalar',
           textColor: const Color(0xFF1DB954),
-          onPressed: () {
-            UpdateService.installDownloadedUpdate(release);
-          },
+          onPressed: triggerInstall,
         ),
         behavior: SnackBarBehavior.floating,
         duration: const Duration(seconds: 14),
