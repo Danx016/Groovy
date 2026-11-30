@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:io';
 import 'package:dio/dio.dart';
 import 'package:flutter/foundation.dart';
@@ -9,12 +10,18 @@ import 'package:shared_preferences/shared_preferences.dart';
 class ReleaseAsset {
   final String name;
   final String browserDownloadUrl;
+  final int? size;
 
-  const ReleaseAsset({required this.name, required this.browserDownloadUrl});
+  const ReleaseAsset({
+    required this.name,
+    required this.browserDownloadUrl,
+    this.size,
+  });
 
   factory ReleaseAsset.fromJson(Map<String, dynamic> json) => ReleaseAsset(
         name: json['name'] as String,
         browserDownloadUrl: json['browser_download_url'] as String,
+        size: (json['size'] as num?)?.toInt(),
       );
 }
 
@@ -84,7 +91,7 @@ class ReleaseInfo {
 }
 
 class UpdateService {
-  static String currentVersion = '2.2.7';
+  static String currentVersion = '2.2.9';
   static const MethodChannel _channel = MethodChannel('com.groovy.music/app_updater');
 
   static const String _apiUrl =
@@ -161,17 +168,75 @@ class UpdateService {
     return '${dir.path}/${getInstallerFileName(release)}';
   }
 
+  static ReleaseAsset? _assetForCurrentPlatform(ReleaseInfo release) {
+    if (!kIsWeb && Platform.isWindows) {
+      return release.assets.cast<ReleaseAsset?>().firstWhere(
+            (a) => a?.name.toLowerCase().endsWith('.exe') ?? false,
+            orElse: () => null,
+          );
+    } else if (!kIsWeb && Platform.isLinux) {
+      final deb = release.assets.cast<ReleaseAsset?>().firstWhere(
+            (a) => a?.name.toLowerCase().endsWith('.deb') ?? false,
+            orElse: () => null,
+          );
+      if (deb != null) return deb;
+      return release.assets.cast<ReleaseAsset?>().firstWhere(
+            (a) =>
+                a?.name.toLowerCase().contains('linux') == true &&
+                a?.name.toLowerCase().endsWith('.appimage') == true,
+            orElse: () => null,
+          );
+    }
+    return release.assets.cast<ReleaseAsset?>().firstWhere(
+          (a) => a?.name.toLowerCase().endsWith('.apk') ?? false,
+          orElse: () => null,
+        );
+  }
+
+  static Future<bool> _isValidInstallerFile(File file, ReleaseInfo release) async {
+    if (!await file.exists()) return false;
+    final len = await file.length();
+    if (len <= 1024 * 1024) return false;
+
+    final expectedSize = _assetForCurrentPlatform(release)?.size;
+    if (expectedSize != null && expectedSize > 0 && len != expectedSize) {
+      return false;
+    }
+
+    // Verify magic header so HTML error pages or corrupted downloads are never treated as valid
+    try {
+      final raf = await file.open();
+      try {
+        final header = await raf.read(2);
+        if (header.length < 2) return false;
+        final lowerPath = file.path.toLowerCase();
+        if (lowerPath.endsWith('.apk') && (header[0] != 0x50 || header[1] != 0x4B)) {
+          return false; // PK zip header
+        }
+        if (lowerPath.endsWith('.exe') && (header[0] != 0x4D || header[1] != 0x5A)) {
+          return false; // MZ PE header
+        }
+      } finally {
+        await raf.close();
+      }
+    } catch (_) {
+      return false;
+    }
+    return true;
+  }
+
   /// Checks if the installer for this release has already been completely downloaded
   static Future<bool> isInstallerDownloaded(ReleaseInfo release) async {
     try {
       final path = await getInstallerFilePath(release);
       final file = File(path);
+      if (await _isValidInstallerFile(file, release)) {
+        return true;
+      }
       if (await file.exists()) {
-        final len = await file.length();
-        // A complete installer binary must be at least 1MB
-        if (len > 1024 * 1024) {
-          return true;
-        }
+        try {
+          await file.delete();
+        } catch (_) {}
       }
       return false;
     } catch (_) {
@@ -344,19 +409,26 @@ class UpdateService {
     }
   }
 
-  /// Installs an already downloaded update file
-  static Future<void> installDownloadedUpdate(ReleaseInfo release) async {
+  /// Installs an already downloaded update file. Returns true if launch succeeded.
+  static Future<bool> installDownloadedUpdate(ReleaseInfo release) async {
     final filePath = await getInstallerFilePath(release);
     final file = File(filePath);
-    if (!await file.exists()) {
+    if (!await _isValidInstallerFile(file, release)) {
+      if (await file.exists()) {
+        try {
+          await file.delete();
+        } catch (_) {}
+      }
       isInstallerReadyNotifier.value = false;
-      downloadErrorNotifier.value = 'El instalador ya no se encuentra en el dispositivo. Vuelve a descargarlo.';
-      return;
+      downloadErrorNotifier.value =
+          'El instalador está incompleto o ya no se encuentra en el dispositivo. Vuelve a descargarlo.';
+      return false;
     }
 
     if (!kIsWeb && Platform.isAndroid) {
       try {
         await _channel.invokeMethod('installApk', {'filePath': filePath});
+        return true;
       } on PlatformException catch (pe) {
         if (pe.code == 'NEED_PERMISSION') {
           downloadErrorNotifier.value =
@@ -365,6 +437,7 @@ class UpdateService {
           downloadErrorNotifier.value =
               'Error al iniciar instalación: ${pe.message ?? pe.code}';
         }
+        return false;
       }
     } else if (!kIsWeb && Platform.isWindows) {
       try {
@@ -372,14 +445,17 @@ class UpdateService {
         final installerPath = filePath.replaceAll('/', '\\');
         final targetAppPath = appExePath.replaceAll('/', '\\');
 
-        // PowerShell one-liner:
-        // 1. Wait 1200ms so this current groovy.exe process exits completely and releases all file locks
-        // 2. Run the Inno Setup installer silently and wait for it (-Wait) to fully write all new files
-        // 3. Relaunch the updated groovy.exe automatically
-        final psCommand =
+        // Encode PowerShell script as UTF-16LE Base64 so paths with spaces/apostrophes never break
+        final psScript =
             'Start-Sleep -Milliseconds 1200; '
-            'Start-Process -FilePath \'$installerPath\' -ArgumentList \'/VERYSILENT /SUPPRESSMSGBOXES /FORCECLOSEAPPLICATIONS\' -Wait; '
-            'Start-Process -FilePath \'$targetAppPath\'';
+            'Start-Process -FilePath "${installerPath.replaceAll('"', '`"')}" -ArgumentList "/SILENT /SP- /SUPPRESSMSGBOXES /FORCECLOSEAPPLICATIONS" -Wait; '
+            'Start-Process -FilePath "${targetAppPath.replaceAll('"', '`"')}"';
+        final utf16Bytes = <int>[];
+        for (final unit in psScript.codeUnits) {
+          utf16Bytes.add(unit & 0xFF);
+          utf16Bytes.add((unit >> 8) & 0xFF);
+        }
+        final encodedCommand = base64Encode(utf16Bytes);
 
         await Process.start(
           'powershell.exe',
@@ -387,8 +463,8 @@ class UpdateService {
             '-WindowStyle', 'Hidden',
             '-NoProfile',
             '-ExecutionPolicy', 'Bypass',
-            '-Command',
-            psCommand,
+            '-EncodedCommand',
+            encodedCommand,
           ],
           mode: ProcessStartMode.detached,
         );
@@ -399,7 +475,7 @@ class UpdateService {
           final normalizedInstaller = filePath.replaceAll('/', '\\');
           await Process.start(
             normalizedInstaller,
-            ['/VERYSILENT', '/SUPPRESSMSGBOXES', '/FORCECLOSEAPPLICATIONS'],
+            ['/SILENT', '/SP-', '/SUPPRESSMSGBOXES', '/FORCECLOSEAPPLICATIONS'],
             mode: ProcessStartMode.detached,
           );
           await Future.delayed(const Duration(milliseconds: 500));
@@ -408,6 +484,7 @@ class UpdateService {
           debugPrint('Failed to launch Windows update installer: $err');
           downloadErrorNotifier.value =
               'No se pudo ejecutar el instalador. Ábrelo manualmente desde tu carpeta temporal o descarga de GitHub.';
+          return false;
         }
       }
     } else if (!kIsWeb && Platform.isLinux) {
@@ -447,7 +524,7 @@ class UpdateService {
         // Last resort: open download page in browser
         debugPrint('[Desktop] Could not install .deb automatically — opening browser.');
         await Process.start('xdg-open', [release.htmlUrl], mode: ProcessStartMode.detached);
-        return;
+        return true;
       }
 
       final appImageEnv = Platform.environment['APPIMAGE'];
@@ -465,11 +542,14 @@ class UpdateService {
         } catch (e) {
           debugPrint('[Desktop] AppImage self-update failed: $e');
           await Process.start('xdg-open', [release.htmlUrl], mode: ProcessStartMode.detached);
+          return true;
         }
       } else {
         await Process.start('xdg-open', [release.htmlUrl], mode: ProcessStartMode.detached);
+        return true;
       }
     }
+    return false;
   }
 
   /// Downloads the release installer. If autoInstall is true and download completes, proceeds to install.
@@ -511,34 +591,58 @@ class UpdateService {
     final partPath = '$targetPath.part';
 
     try {
-      final partFile = File(partPath);
-      if (await partFile.exists()) {
+      const maxAttempts = 2;
+      for (int attempt = 1; attempt <= maxAttempts; attempt++) {
         try {
-          await partFile.delete();
-        } catch (_) {}
-      }
-
-      await _dio.download(
-        downloadUrl,
-        partPath,
-        onReceiveProgress: (received, total) {
-          if (total > 0) {
-            final p = (received / total).clamp(0.0, 1.0);
-            downloadProgressNotifier.value = p;
+          final partFile = File(partPath);
+          if (await partFile.exists()) {
+            try {
+              await partFile.delete();
+            } catch (_) {}
           }
-        },
-      );
 
-      // Once download finishes completely, atomically rename .part to the final installer file
-      final completedPartFile = File(partPath);
-      if (await completedPartFile.exists()) {
-        final finalFile = File(targetPath);
-        if (await finalFile.exists()) {
-          try {
-            await finalFile.delete();
-          } catch (_) {}
+          await _dio.download(
+            downloadUrl,
+            partPath,
+            options: Options(
+              receiveTimeout: const Duration(minutes: 10),
+              headers: {'Accept': '*/*'},
+            ),
+            onReceiveProgress: (received, total) {
+              if (total > 0) {
+                final p = (received / total).clamp(0.0, 1.0);
+                downloadProgressNotifier.value = p;
+              }
+            },
+          );
+
+          final completedPartFile = File(partPath);
+          final expectedSize = _assetForCurrentPlatform(release)?.size;
+          final actualSize = await completedPartFile.exists() ? await completedPartFile.length() : 0;
+          if (expectedSize != null && expectedSize > 0 && actualSize != expectedSize) {
+            throw Exception('Incomplete download ($actualSize/$expectedSize bytes)');
+          }
+
+          // Atomically rename .part to the final installer file
+          if (await completedPartFile.exists()) {
+            final finalFile = File(targetPath);
+            if (await finalFile.exists()) {
+              try {
+                await finalFile.delete();
+              } catch (_) {}
+            }
+            await completedPartFile.rename(targetPath);
+          }
+
+          if (!await _isValidInstallerFile(File(targetPath), release)) {
+            throw Exception('Downloaded installer failed integrity check');
+          }
+          break;
+        } catch (e) {
+          if (attempt == maxAttempts) rethrow;
+          downloadProgressNotifier.value = 0.0;
+          await Future.delayed(const Duration(milliseconds: 1200));
         }
-        await completedPartFile.rename(targetPath);
       }
 
       isDownloadingNotifier.value = false;
