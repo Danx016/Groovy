@@ -529,10 +529,54 @@ jobs:
             *.deb
 
 
-  # Create Release with Android, Windows and Linux artifacts
+  # iOS Build (unsigned IPA for AltStore / SideStore / Sideloadly / TrollStore — no Mac required)
+  build-ios:
+    runs-on: macos-latest
+    needs: check-secrets
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.47.9'
+          channel: 'stable'
+          cache: true
+
+      - name: Install dependencies
+        run: flutter pub get
+
+      - name: Build iOS (no-codesign)
+        env:
+          COUNTLY_SERVER_URL: ${{ secrets.COUNTLY_SERVER_URL }}
+          COUNTLY_APP_KEY: ${{ secrets.COUNTLY_APP_KEY }}
+        run: |
+          if [ -n "$COUNTLY_APP_KEY" ]; then
+            echo "::add-mask::$COUNTLY_APP_KEY"
+            flutter build ios --release --no-codesign \
+              --dart-define=COUNTLY_SERVER_URL="$COUNTLY_SERVER_URL" \
+              --dart-define=COUNTLY_APP_KEY="$COUNTLY_APP_KEY"
+          else
+            flutter build ios --release --no-codesign
+          fi
+
+      - name: Package Unsigned IPA
+        run: |
+          rm -rf Payload Groovy.ipa
+          mkdir -p Payload
+          cp -R build/ios/iphoneos/Runner.app Payload/
+          zip -r -y Groovy.ipa Payload
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: ios-ipa
+          path: Groovy.ipa
+
+  # Create Release with Android, Windows, Linux and iOS artifacts
   release:
     runs-on: ubuntu-latest
-    needs: [build-android, build-windows, build-linux]
+    needs: [build-android, build-windows, build-linux, build-ios]
     if: always() && !cancelled() && needs.build-android.result == 'success' && needs.build-windows.result == 'success'
     steps:
       - name: Checkout
@@ -578,6 +622,13 @@ jobs:
         with:
           name: linux-build
           path: artifacts/linux/
+
+      - name: Download iOS IPA
+        if: needs.build-ios.result == 'success'
+        uses: actions/download-artifact@v4
+        with:
+          name: ios-ipa
+          path: artifacts/ios/
 
       - name: Package Windows
         run: |
@@ -634,6 +685,9 @@ jobs:
           - \`Groovy-Linux.deb\` — Paquete Debian/Ubuntu, instala con doble clic
           - \`Groovy-linux-install.sh\` — Script instalador fácil
 
+          **🍎 iPhone / iPad (iOS):**
+          - \`Groovy.ipa\` — IPA sin firmar (instálalo desde Windows con Sideloadly, AltStore o SideStore sin necesitar Mac)
+
           ### 📝 Registro Completo de Cambios
           Consulta [CHANGELOG.md](https://github.com/Danx016/Groovy/blob/master/CHANGELOG.md) para el historial completo.
           '''
@@ -658,5 +712,6 @@ jobs:
             artifacts/linux/*.AppImage
             artifacts/linux/*.deb
             artifacts/linux/Groovy-linux-install.sh
+            artifacts/ios/Groovy.ipa
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
