@@ -83,7 +83,7 @@ class _GroovyJamSheetState extends State<GroovyJamSheet> {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final isDark = theme.brightness == Brightness.dark;
-    final player = Provider.of<PlayerProvider>(context);
+    final player = Provider.of<PlayerProvider>(context, listen: false);
 
     final bgColor = isDark ? const Color(0xFF1C1C1E) : Colors.white;
     final textColor = isDark ? Colors.white : const Color(0xFF1C1C1E);

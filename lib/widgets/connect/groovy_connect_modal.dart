@@ -68,8 +68,11 @@ class _GroovyConnectModalState extends State<GroovyConnectModal> {
   void initState() {
     super.initState();
     _loadLocalDeviceInfo();
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      _startDeviceDiscovery();
+    // Defer heavy network/UDP/Cast discovery until the modal open animation settles
+    Future.delayed(const Duration(milliseconds: 350), () {
+      if (mounted) {
+        _startDeviceDiscovery();
+      }
     });
   }
 
@@ -98,19 +101,12 @@ class _GroovyConnectModalState extends State<GroovyConnectModal> {
       debugPrint('[GroovyConnect] Discovery error: $e');
     }
 
-    // 2. UPnP / DLNA discovery on local network
+    // 2. UPnP / DLNA discovery on local network (UpnpService notifies listeners on updates)
     try {
       final upnp = Provider.of<UpnpService>(context, listen: false);
+      _upnpDevices = List.of(upnp.devices);
       upnp.discover();
       _pollTimer?.cancel();
-      _pollTimer = Timer.periodic(const Duration(milliseconds: 700), (_) {
-        if (mounted) {
-          final currentList = upnp.devices;
-          if (currentList.length != _upnpDevices.length) {
-            setState(() => _upnpDevices = List.of(currentList));
-          }
-        }
-      });
     } catch (e) {
       debugPrint('[GroovyConnect] UPnP error: $e');
     }
@@ -125,8 +121,8 @@ class _GroovyConnectModalState extends State<GroovyConnectModal> {
     }
 
     _discoveryPeriodicTimer?.cancel();
-    _discoveryPeriodicTimer = Timer.periodic(const Duration(seconds: 3), (_) {
-      if (mounted) {
+    _discoveryPeriodicTimer = Timer.periodic(const Duration(seconds: 6), (_) {
+      if (mounted && !groovyConnect.isDiscovering) {
         final currentAuth = Provider.of<AuthProvider>(context, listen: false);
         groovyConnect.updateAuth(
           token: currentAuth.token,
@@ -417,8 +413,10 @@ class _GroovyConnectModalState extends State<GroovyConnectModal> {
 
     final castService = Provider.of<CastService>(context);
     final upnpService = Provider.of<UpnpService>(context);
+    _upnpDevices = upnpService.devices;
     final groovyConnect = Provider.of<GroovyConnectService>(context);
-    final player = Provider.of<PlayerProvider>(context);
+    final player = Provider.of<PlayerProvider>(context, listen: false);
+    final isPlayerPlaying = context.select<PlayerProvider, bool>((p) => p.isPlaying);
     final auth = Provider.of<AuthProvider>(context);
 
     final isCastConnected = castService.isConnected;
@@ -712,7 +710,7 @@ class _GroovyConnectModalState extends State<GroovyConnectModal> {
                           ? '${dev.platform} • Red local (Wi-Fi)'
                           : '${dev.platform} • En la nube',
                       badge: isThisConnected
-                          ? (player.isPlaying ? 'Reproduciendo' : 'En remoto')
+                          ? (isPlayerPlaying ? 'Reproduciendo' : 'En remoto')
                           : (dev.isPlaying ? 'En uso' : 'En línea'),
                       isConnected: isThisConnected,
                       isLoading: isConnecting,
@@ -946,9 +944,12 @@ class _GroovyConnectModalState extends State<GroovyConnectModal> {
             child: Row(
               mainAxisSize: MainAxisSize.min,
               children: [
-                _EqualizerBars(
-                  isPlaying: player.isPlaying,
-                  color: accentColor,
+                Selector<PlayerProvider, bool>(
+                  selector: (_, p) => p.isPlaying,
+                  builder: (_, playing, __) => _EqualizerBars(
+                    isPlaying: playing,
+                    color: accentColor,
+                  ),
                 ),
                 const SizedBox(width: 6),
                 Text(

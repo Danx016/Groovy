@@ -49,6 +49,7 @@ class _HomeScreenState extends State<HomeScreen> {
   void initState() {
     super.initState();
     WidgetsBinding.instance.addPostFrameCallback((_) {
+      YtDlpService().warmUpCloudConnection();
       RecommendationService().refreshStudiedRecommendations();
       _loadCuratedHomeSections();
     });

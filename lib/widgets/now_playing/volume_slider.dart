@@ -70,16 +70,16 @@ class _VolumeSliderState extends State<VolumeSlider> {
 
   @override
   Widget build(BuildContext context) {
-    return Consumer2<PlayerProvider, GroovyConnectService>(
-      builder: (context, playerProvider, groovyConnect, _) {
-        final isRemote = groovyConnect.isConnected;
-        final activeVolume = isRemote
-            ? (_isDragging ? _dragValue : playerProvider.volume)
-            : (!kIsWeb && Platform.isAndroid
-                ? (_isDragging ? _dragValue : _systemVolume)
-                : (_isDragging ? _dragValue : playerProvider.volume));
+    final playerProvider = Provider.of<PlayerProvider>(context, listen: false);
+    final playerVolume = context.select<PlayerProvider, double>((p) => p.volume);
+    final isRemote = context.select<GroovyConnectService, bool>((g) => g.isConnected);
+    final activeVolume = isRemote
+        ? (_isDragging ? _dragValue : playerVolume)
+        : (!kIsWeb && Platform.isAndroid
+            ? (_isDragging ? _dragValue : _systemVolume)
+            : (_isDragging ? _dragValue : playerVolume));
 
-        return Row(
+    return Row(
           children: [
             Icon(
               Icons.volume_mute_rounded,
@@ -156,8 +156,6 @@ class _VolumeSliderState extends State<VolumeSlider> {
             ),
           ],
         );
-      },
-    );
   }
 }
 

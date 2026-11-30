@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:isolate';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:path_provider/path_provider.dart';
@@ -31,6 +32,76 @@ Map<String, dynamic> _decodeJsonMap(String jsonStr) {
 }
 
 /// Audio stream information returned by yt-dlp.
+/// Runs youtube_explode_dart manifest extraction in a separate background Isolate
+/// so 1-2MB HTML/JS parsing NEVER freezes the main Flutter UI thread.
+Future<YtStreamInfo?> _resolveViaFastDartIsolate(
+  String cleanId, {
+  required bool preferTv,
+  required bool preferMp4,
+  required bool isDesktop,
+  required bool isAndroid,
+}) async {
+  return Isolate.run(() async {
+    final client = yt.YoutubeExplode();
+    try {
+      final clients = isDesktop
+          ? [yt.YoutubeApiClient.tv, yt.YoutubeApiClient.android]
+          : [yt.YoutubeApiClient.android, yt.YoutubeApiClient.tv, yt.YoutubeApiClient.ios];
+      final manifest = await client.videos.streamsClient
+          .getManifest(cleanId, ytClients: clients)
+          .timeout(const Duration(milliseconds: 4500));
+      final audioOnly = manifest.audioOnly;
+      if (audioOnly.isEmpty) return null;
+
+      yt.AudioStreamInfo? best;
+      if (preferTv) {
+        final tvStreams = audioOnly.where((s) => s.url.toString().contains('c=TVHTML5'));
+        if (tvStreams.isNotEmpty) {
+          final mp4Tv = tvStreams.where((s) =>
+              s.container.name.toLowerCase() == 'mp4' ||
+              s.container.name.toLowerCase() == 'm4a');
+          best = mp4Tv.isNotEmpty ? mp4Tv.withHighestBitrate() : tvStreams.withHighestBitrate();
+        }
+      }
+      if (best == null && preferMp4) {
+        final mp4Streams = audioOnly.where((s) =>
+            s.container.name.toLowerCase() == 'mp4' ||
+            s.container.name.toLowerCase() == 'm4a');
+        if (mp4Streams.isNotEmpty) {
+          best = mp4Streams.withHighestBitrate();
+        }
+      }
+      best ??= audioOnly.withHighestBitrate();
+
+      final url = best.url.toString();
+      if (url.isEmpty) return null;
+      final urlAndroid = url.contains('c=ANDROID');
+      final urlIos = url.contains('c=IOS');
+      final userAgent = urlAndroid
+          ? 'com.google.android.youtube/17.36.4 (Linux; U; Android 12; GB) gzip'
+          : urlIos
+              ? 'com.google.ios.youtube/17.36.4 (iPhone14,3; U; CPU iOS 15_6 like Mac OS X)'
+              : isAndroid
+                  ? 'Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Mobile Safari/537.36'
+                  : 'Mozilla/5.0 (SMART-TV; LINUX; Tizen 6.0) AppleWebKit/538.1 (KHTML, like Gecko) Version/6.0 TV Safari/538.1';
+
+      return YtStreamInfo(
+        url: url,
+        headers: {
+          'User-Agent': userAgent,
+          'Origin': 'https://www.youtube.com',
+          'Referer': 'https://www.youtube.com/',
+        },
+        ext: best.container.name,
+      );
+    } catch (_) {
+      return null;
+    } finally {
+      client.close();
+    }
+  });
+}
+
 class YtStreamInfo {
   final String url;
   final Map<String, String> headers;
@@ -138,13 +209,27 @@ class YtDlpService {
     _inFlightResolutions.remove(videoId);
   }
 
-  /// Fires a single non-blocking batch request to pre-warm up to 6 video IDs on the Cloud VPS
-  /// while the user browses search results, albums, or playlists.
+  /// Pre-opens the HTTP/TLS keep-alive socket to the Cloud Fast-Stream VPS
+  /// so the very first song tap never pays a cold TLS handshake.
+  void warmUpCloudConnection() {
+    unawaited(() async {
+      try {
+        final req = await _cloudStreamClient
+            .getUrl(Uri.parse('https://delosmontesdemaria.dev/groovy/api/stream/health'))
+            .timeout(const Duration(milliseconds: 2500));
+        final resp = await req.close().timeout(const Duration(milliseconds: 2500));
+        await resp.drain<void>();
+      } catch (_) {}
+    }());
+  }
+
+  /// Fires a single non-blocking batch request to pre-warm up to 10 video IDs on the Cloud VPS
+  /// and caches any already-resolved stream URLs directly in [_streamInfoCache] for 0ms playback.
   void prewarmCloudBatch(List<String> videoIds) {
     final valid = videoIds
         .map((id) => id.replaceFirst('ytmusic://', '').replaceFirst('yt_', '').trim())
         .where((id) => RegExp(r'^[a-zA-Z0-9_-]{11}$').hasMatch(id) && !_streamInfoCache.containsKey(id))
-        .take(6)
+        .take(10)
         .toList();
     if (valid.isEmpty) return;
 
@@ -152,11 +237,38 @@ class YtDlpService {
       try {
         final req = await _cloudStreamClient
             .postUrl(Uri.parse('https://delosmontesdemaria.dev/groovy/api/stream/prewarm'))
-            .timeout(const Duration(milliseconds: 2000));
+            .timeout(const Duration(milliseconds: 2500));
         req.headers.set('Content-Type', 'application/json');
         req.write(jsonEncode({'ids': valid}));
-        final resp = await req.close().timeout(const Duration(milliseconds: 2000));
-        await resp.drain<void>();
+        final resp = await req.close().timeout(const Duration(milliseconds: 2500));
+        if (resp.statusCode == 200) {
+          final body = await resp.transform(utf8.decoder).join();
+          final json = jsonDecode(body) as Map<String, dynamic>;
+          final streams = json['streams'];
+          if (streams is Map) {
+            final now = DateTime.now();
+            streams.forEach((key, value) {
+              if (value is Map<String, dynamic>) {
+                final url = value['url']?.toString() ?? '';
+                if (url.isEmpty) return;
+                if (!kIsWeb && Platform.isIOS) {
+                  final ext = (value['ext']?.toString() ?? '').toLowerCase();
+                  if (ext == 'webm' || url.contains('mime=audio%2Fwebm')) return;
+                }
+                final rawHeaders = value['headers'] as Map<String, dynamic>? ?? {};
+                final headers = rawHeaders.map((k, v) => MapEntry(k.toString(), v.toString()));
+                final ext = value['ext']?.toString() ?? 'webm';
+                final cleanKey = key.toString();
+                if (!_streamInfoCache.containsKey(cleanKey)) {
+                  _streamInfoCache[cleanKey] = YtStreamInfo(url: url, headers: headers, ext: ext);
+                  _streamCacheTime[cleanKey] = now;
+                }
+              }
+            });
+          }
+        } else {
+          await resp.drain<void>();
+        }
       } catch (_) {}
     }());
   }
@@ -373,14 +485,14 @@ class YtDlpService {
         }
       }
 
-      // Fetch continuation pages only if the first page yielded very few songs (< 15)
+      // Fetch continuation pages to gather more results when below the requested limit
       int pages = 0;
-      while (results.length < 15 && continuationToken != null && pages < 1) {
+      while (results.length < limit && continuationToken != null && pages < 2) {
         pages++;
         try {
           final contReq = await _innertubeHttpClient.postUrl(
             Uri.parse('https://music.youtube.com/youtubei/v1/search?continuation=$continuationToken&prettyPrint=false&key=AIzaSyC9XL3ZjWddXya6X74dJoCTL-KLET5YdU'),
-          );
+          ).timeout(const Duration(milliseconds: 2500));
           _innertubeHeaders.forEach((k, v) => contReq.headers.set(k, v));
           contReq.write(jsonEncode({
             'context': {
@@ -392,12 +504,12 @@ class YtDlpService {
               }
             },
           }));
-          final contResp = await contReq.close();
+          final contResp = await contReq.close().timeout(const Duration(milliseconds: 2500));
           if (contResp.statusCode != 200) {
             await contResp.drain<void>();
             break;
           }
-          final contJsonStr = await contResp.transform(utf8.decoder).join();
+          final contJsonStr = await contResp.transform(utf8.decoder).join().timeout(const Duration(milliseconds: 2500));
           final contRes = jsonDecode(contJsonStr) as Map<String, dynamic>;
           final shelfCont = contRes['continuationContents']?['musicShelfContinuation'];
           if (shelfCont == null) break;
@@ -1159,11 +1271,17 @@ class YtDlpService {
 
   /// Queries the high-speed Oracle Cloud Fast-Stream endpoint (delosmontesdemaria.dev)
   /// which returns cached streams in 118-300ms and cold streams in ~4.8s (faster than local yt-dlp.exe ~7s).
-  Future<YtStreamInfo?> queryCloudStreamEndpoint(String cleanId, {String? title, String? artist}) async {
+  Future<YtStreamInfo?> queryCloudStreamEndpoint(
+    String cleanId, {
+    String? title,
+    String? artist,
+    bool forceRefresh = false,
+  }) async {
     try {
       final queryParams = <String, String>{'id': cleanId};
       if (title != null && title.isNotEmpty) queryParams['title'] = title;
       if (artist != null && artist.isNotEmpty && artist != 'Unknown Artist') queryParams['artist'] = artist;
+      if (forceRefresh) queryParams['forceRefresh'] = '1';
 
       final uri = Uri.parse('https://delosmontesdemaria.dev/groovy/api/stream/resolve')
           .replace(queryParameters: queryParams);
@@ -1219,47 +1337,24 @@ class YtDlpService {
       // 0. FAST CLOUD RACE at t=0ms (118-300ms when cached on VPS, zero main-thread CPU)
       startCloudRace(completer);
 
-      // 1. FALLBACK: Pure-Dart Innertube attempt (starts only after 2500ms if Cloud/yt-dlp haven't answered,
-      // so youtube_explode_dart never parses heavy HTML/JS on the main UI isolate during normal loads).
+      // 1. BACKGROUND ISOLATE FAST-PATH: Pure-Dart Innertube in a separate Isolate
+      // Starts at 120ms with ZERO main-thread UI blocking!
       unawaited(() async {
-        await Future.delayed(const Duration(milliseconds: 2500));
+        await Future.delayed(const Duration(milliseconds: 120));
         if (completer.isCompleted) return;
-        try {
-          final manifest = await _fallbackClient.videos.streamsClient
-              .getManifest(cleanId, ytClients: [
-                yt.YoutubeApiClient.tv,
-                yt.YoutubeApiClient.android,
-              ])
-              .timeout(const Duration(milliseconds: 3500));
-          final audioOnly = manifest.audioOnly;
-          if (audioOnly.isNotEmpty) {
-            final best = _selectBestAudioStream(audioOnly, preferTv: true);
-            final url = best.url.toString();
-            if (url.isNotEmpty && !completer.isCompleted) {
-              final isAndroid = url.contains('c=ANDROID');
-              final isIos = url.contains('c=IOS');
-              final userAgent = isAndroid
-                  ? 'com.google.android.youtube/17.36.4 (Linux; U; Android 12; GB) gzip'
-                  : isIos
-                      ? 'com.google.ios.youtube/17.36.4 (iPhone14,3; U; CPU iOS 15_6 like Mac OS X)'
-                      : 'Mozilla/5.0 (SMART-TV; LINUX; Tizen 6.0) AppleWebKit/538.1 (KHTML, like Gecko) Version/6.0 TV Safari/538.1';
-              final info = YtStreamInfo(
-                url: url,
-                headers: {
-                  'User-Agent': userAgent,
-                  'Origin': 'https://www.youtube.com',
-                  'Referer': 'https://www.youtube.com/',
-                },
-                ext: best.container.name,
-              );
-              _streamInfoCache[cleanId] = info;
-              _streamCacheTime[cleanId] = DateTime.now();
-              debugPrint('[yt-dlp/Desktop] ⚡ Resolved $cleanId via FastDart (fast path)');
-              completer.complete(info);
-              return;
-            }
-          }
-        } catch (_) {}
+        final info = await _resolveViaFastDartIsolate(
+          cleanId,
+          preferTv: true,
+          preferMp4: true,
+          isDesktop: true,
+          isAndroid: false,
+        );
+        if (info != null && info.url.isNotEmpty && !completer.isCompleted) {
+          _streamInfoCache[cleanId] = info;
+          _streamCacheTime[cleanId] = DateTime.now();
+          debugPrint('[yt-dlp/Desktop] ⚡ Resolved $cleanId via FastDart Isolate');
+          completer.complete(info);
+        }
       }());
 
       // 2. SUBPROCESS PATH: yt-dlp binary (starts after 800ms if Cloud/FastDart haven't finished)
@@ -1351,47 +1446,23 @@ class YtDlpService {
       // 0. FAST CLOUD RACE at t=0ms (118-300ms when cached on VPS, zero main-thread CPU)
       startCloudRace(completer);
 
-      // 1. FALLBACK: Pure-Dart Innertube attempt (starts after 2500ms on Android, or 600ms on iOS where Chaquopy isn't available)
+      // 1. BACKGROUND ISOLATE FAST-PATH: Pure-Dart Innertube in a separate Isolate (0ms UI freeze)
       unawaited(() async {
-        await Future.delayed(Duration(milliseconds: Platform.isIOS ? 600 : 2500));
+        await Future.delayed(const Duration(milliseconds: 120));
         if (completer.isCompleted) return;
-        try {
-          final manifest = await _fallbackClient.videos.streamsClient
-              .getManifest(cleanId, ytClients: [
-                yt.YoutubeApiClient.android,
-                yt.YoutubeApiClient.tv,
-                yt.YoutubeApiClient.ios,
-              ])
-              .timeout(const Duration(milliseconds: 3500));
-          final audioOnly = manifest.audioOnly;
-          if (audioOnly.isNotEmpty) {
-            final best = _selectBestAudioStream(audioOnly);
-            final url = best.url.toString();
-            if (url.isNotEmpty && !completer.isCompleted) {
-              final isAndroid = url.contains('c=ANDROID');
-              final isIos = url.contains('c=IOS');
-              final userAgent = isAndroid
-                  ? 'com.google.android.youtube/17.36.4 (Linux; U; Android 12; GB) gzip'
-                  : isIos
-                      ? 'com.google.ios.youtube/17.36.4 (iPhone14,3; U; CPU iOS 15_6 like Mac OS X)'
-                      : 'Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Mobile Safari/537.36';
-              final info = YtStreamInfo(
-                url: url,
-                headers: {
-                  'User-Agent': userAgent,
-                  'Origin': 'https://www.youtube.com',
-                  'Referer': 'https://www.youtube.com/',
-                },
-                ext: best.container.name,
-              );
-              _streamInfoCache[cleanId] = info;
-              _streamCacheTime[cleanId] = DateTime.now();
-              debugPrint('[yt-dlp/Mobile] ⚡ Resolved $cleanId via FastDart');
-              completer.complete(info);
-              return;
-            }
-          }
-        } catch (_) {}
+        final info = await _resolveViaFastDartIsolate(
+          cleanId,
+          preferTv: false,
+          preferMp4: Platform.isIOS,
+          isDesktop: false,
+          isAndroid: Platform.isAndroid,
+        );
+        if (info != null && info.url.isNotEmpty && !completer.isCompleted) {
+          _streamInfoCache[cleanId] = info;
+          _streamCacheTime[cleanId] = DateTime.now();
+          debugPrint('[yt-dlp/Mobile] ⚡ Resolved $cleanId via FastDart Isolate');
+          completer.complete(info);
+        }
       }());
 
       // 2. FALLBACK (Chaquopy on Android after 800ms, or secondary FastDart on iOS/Android)

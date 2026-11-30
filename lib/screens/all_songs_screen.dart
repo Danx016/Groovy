@@ -350,8 +350,10 @@ class _AllSongsScreenState extends State<AllSongsScreen> {
                             tooltip: 'Reproducción aleatoria',
                           ),
                           const SizedBox(width: 8),
-                          Consumer<PlayerProvider>(
-                            builder: (context, playerProvider, _) {
+                          Selector<PlayerProvider, (String?, bool)>(
+                            selector: (_, p) => (p.currentSong?.id, p.isPlaying),
+                            builder: (context, _, __) {
+                              final playerProvider = Provider.of<PlayerProvider>(context, listen: false);
                               final currentId = playerProvider.currentSong?.id;
                               final cleanCurrentId = currentId
                                   ?.replaceFirst('ytmusic://', '')

@@ -52,6 +52,8 @@ class RecommendationService extends ChangeNotifier {
   Map<String, int> _skipCounts = {};
   Map<int, Map<String, double>> _timePatterns = {};
   List<String> _recentlyPlayed = [];
+  List<String> _recentSearchQueries = [];
+  Map<String, double> _searchAffinity = {};
   Set<String> _starredSongs = {};
 
   final Map<String, int> _recentIndex = {};
@@ -75,7 +77,118 @@ class RecommendationService extends ChangeNotifier {
   bool get enabled => _enabled;
   Map<String, SongProfile> get profiles => Map.unmodifiable(_profiles);
   List<String> get recentlyPlayed => List.unmodifiable(_recentlyPlayed);
+  List<String> get recentSearchQueries => List.unmodifiable(_recentSearchQueries);
   List<String> getTopArtists([int limit = 5]) => _getTopArtists(limit);
+
+  /// Records a search query so both Search ranking and Home recommendations
+  /// adapt to what the user actively searches for.
+  void trackSearchQuery(String query) {
+    final clean = query.trim();
+    if (clean.length < 2) return;
+    final lower = clean.toLowerCase();
+
+    _recentSearchQueries.removeWhere((q) => q.toLowerCase() == lower);
+    _recentSearchQueries.insert(0, clean);
+    if (_recentSearchQueries.length > 30) {
+      _recentSearchQueries = _recentSearchQueries.take(30).toList();
+    }
+
+    _searchAffinity[lower] = (_searchAffinity[lower] ?? 0.0) + 1.5;
+
+    final detectedGenre = YoutubeService.detectGenreInQuery(clean);
+    if (detectedGenre != null && detectedGenre.isNotEmpty) {
+      _genreAffinity[detectedGenre] = (_genreAffinity[detectedGenre] ?? 0.0) + 1.5;
+      _maxGenreAffinity = null;
+    }
+
+    for (final artistKey in _artistAffinity.keys.toList()) {
+      if (artistKey.length >= 3 && (lower.contains(artistKey) || artistKey.contains(lower))) {
+        _artistAffinity[artistKey] = (_artistAffinity[artistKey] ?? 0.0) + 0.8;
+        _maxArtistAffinity = null;
+      }
+    }
+
+    _scheduleSave();
+    notifyListeners();
+  }
+
+  /// Computes a bounded personalization boost (0..240) for search results
+  /// based on the user's listening affinity and search history.
+  double getPersonalizationBoost({String? title, String? artist, String? genre}) {
+    if (!_enabled) return 0;
+    double boost = 0;
+
+    final aKey = (artist ?? '').trim().toLowerCase();
+    if (aKey.isNotEmpty) {
+      final aAff = _artistAffinity[aKey] ?? 0.0;
+      if (aAff > 0) {
+        boost += (aAff * 14).clamp(0.0, 120.0);
+      } else {
+        for (final entry in _artistAffinity.entries) {
+          if (entry.key.length >= 3 && aKey.contains(entry.key)) {
+            boost += (entry.value * 10).clamp(0.0, 90.0);
+            break;
+          }
+        }
+      }
+    }
+
+    final gKey = (genre ?? '').trim().toLowerCase();
+    if (gKey.isNotEmpty && (_genreAffinity[gKey] ?? 0.0) > 0) {
+      boost += ((_genreAffinity[gKey] ?? 0.0) * 10).clamp(0.0, 60.0);
+    }
+
+    final tLower = (title ?? '').trim().toLowerCase();
+    for (int i = 0; i < _recentSearchQueries.length && i < 8; i++) {
+      final q = _recentSearchQueries[i].toLowerCase();
+      if (q.length >= 3 && (aKey.contains(q) || tLower.contains(q))) {
+        boost += (45 - i * 4).toDouble().clamp(10.0, 45.0);
+        break;
+      }
+    }
+
+    return boost.clamp(0.0, 240.0);
+  }
+
+  /// Returns adaptive quick-search chips tailored to the user's searches,
+  /// favorite artists, and top genres.
+  List<String> getAdaptiveSearchChips({int limit = 10}) {
+    final chips = <String>[];
+    final seen = <String>{};
+
+    void addChip(String raw) {
+      final clean = raw.trim();
+      if (clean.length < 2) return;
+      if (seen.add(clean.toLowerCase())) {
+        chips.add(clean);
+      }
+    }
+
+    for (final q in _recentSearchQueries.take(4)) {
+      addChip(q);
+    }
+    for (final a in _getTopArtists(4)) {
+      addChip(a);
+    }
+    for (final g in _getTopGenres(4)) {
+      addChip(g);
+    }
+
+    const defaults = [
+      'Salsa',
+      'Vallenato',
+      'Reguetón',
+      'Pop Latino',
+      'Electrónica',
+      'Baladas',
+    ];
+    for (final d in defaults) {
+      if (chips.length >= limit) break;
+      addChip(d);
+    }
+
+    return chips.take(limit).toList();
+  }
 
   Future<void> refreshStudiedRecommendations({bool force = false}) async {
     if (!_enabled || _isFetchingStudied) return;
@@ -85,7 +198,9 @@ class RecommendationService extends ChangeNotifier {
         : '';
     var targetArtist = recentArtist.isNotEmpty
         ? recentArtist
-        : (topArtists.isNotEmpty ? topArtists.first : '');
+        : (topArtists.isNotEmpty
+            ? topArtists.first
+            : (_recentSearchQueries.isNotEmpty ? _recentSearchQueries.first : ''));
 
     if (targetArtist.isEmpty) {
       targetArtist = 'éxitos top música';
@@ -598,6 +713,8 @@ class RecommendationService extends ChangeNotifier {
     _skipCounts.clear();
     _timePatterns.clear();
     _recentlyPlayed.clear();
+    _recentSearchQueries.clear();
+    _searchAffinity.clear();
     _recentIndex.clear();
     _starredSongs.clear();
     _artistRatingAffinity.clear();
@@ -752,6 +869,8 @@ class RecommendationService extends ChangeNotifier {
         _artistRatingAffinity = _parseDoubleMap(d['artistRatings']);
         _genreRatingAffinity = _parseDoubleMap(d['genreRatings']);
         _recentlyPlayed = List<String>.from(d['recent'] ?? []);
+        _recentSearchQueries = List<String>.from(d['recentSearches'] ?? []);
+        _searchAffinity = _parseDoubleMap(d['searchAffinity']);
         _starredSongs = Set<String>.from(d['starred'] ?? []);
       } catch (e) {
         debugPrint('RecommendationService: error loading main data: $e');
@@ -797,6 +916,8 @@ class RecommendationService extends ChangeNotifier {
         'genres': _genreAffinity,
         'albums': _albumAffinity,
         'recent': _recentlyPlayed,
+        'recentSearches': _recentSearchQueries,
+        'searchAffinity': _searchAffinity,
         'starred': _starredSongs.toList(),
         'artistRatings': _artistRatingAffinity,
         'genreRatings': _genreRatingAffinity,

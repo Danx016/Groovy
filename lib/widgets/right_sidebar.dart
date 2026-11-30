@@ -431,8 +431,17 @@ class _RightSidebarState extends State<RightSidebar> {
     final isDark = theme.brightness == Brightness.dark;
 
     return RepaintBoundary(
-      child: Consumer<PlayerProvider>(
-        builder: (context, player, _) {
+      child: Selector<PlayerProvider, (String?, String?, bool, int, int, bool)>(
+        selector: (_, p) => (
+          p.currentSong?.id,
+          p.currentRadioStation?.id,
+          p.isPlayingRadio,
+          p.queue.length,
+          p.currentIndex,
+          p.isPlaying,
+        ),
+        builder: (context, _, __) {
+          final player = Provider.of<PlayerProvider>(context, listen: false);
           final currentSong = player.currentSong;
           final radioStation = player.currentRadioStation;
           final isPlayingRadio = player.isPlayingRadio && radioStation != null;
