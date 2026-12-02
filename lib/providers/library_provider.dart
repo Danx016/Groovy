@@ -895,6 +895,7 @@ class LibraryProvider extends ChangeNotifier {
       }
       if (songs.isNotEmpty) {
         _randomSongs = songs;
+        YtDlpService().prewarmCloudBatch(songs.take(10).map((s) => s.id).toList());
       } else {
         final onlineCached = cachedAllSongs.where((s) => !s.isLocal && !s.id.startsWith('local_')).toList();
         if (onlineCached.isNotEmpty) {

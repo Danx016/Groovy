@@ -182,8 +182,9 @@ class _LyricsListViewState extends State<LyricsListView> {
       return;
     }
 
-    // Compensate for hardware/audio pipeline latency (~70ms) so lyrics highlight in real-time
-    final effectivePos = pos + const Duration(milliseconds: 70);
+    // Compensate for hardware/audio pipeline latency (~110ms on Android's 200ms stream cadence, ~70ms elsewhere)
+    final lookaheadMs = (!kIsWeb && Platform.isAndroid) ? 110 : 70;
+    final effectivePos = pos + Duration(milliseconds: lookaheadMs);
 
     int low = 0;
     int high = _items.length - 1;
@@ -374,12 +375,12 @@ class _LyricsListViewState extends State<LyricsListView> {
         }
 
         // Fluid and snappy 120 FPS transitions:
-        // 380ms for stanza jumps, 280ms for line jumps with smooth easeOutCubic curve.
+        // 300ms for stanza jumps, 220ms for line jumps with smooth easeOutCubic curve.
         final bool isLargeJump = scrollDelta > 120.0;
         final effectiveDuration = duration ??
             (isLargeJump
-                ? const Duration(milliseconds: 380)
-                : const Duration(milliseconds: 280));
+                ? const Duration(milliseconds: 300)
+                : const Duration(milliseconds: 220));
 
         _scrollController.animateTo(
           clamped,
@@ -464,12 +465,14 @@ class _LyricsListViewState extends State<LyricsListView> {
               }
               return false;
             },
-            // ListView.builder: cacheExtent pre-renders 1400px so subsequent stanzas/paragraphs
-            // are ready without layout spikes or premature extent clamping.
+            // ListView.builder: cacheExtent pre-renders 650px for smooth scrolling without excess layout cost.
             child: ListView.builder(
               controller: _scrollController,
-              cacheExtent: 1400.0,
-              physics: const BouncingScrollPhysics(parent: AlwaysScrollableScrollPhysics()),
+              // ignore: deprecated_member_use
+              cacheExtent: 650.0,
+              physics: isMobile
+                  ? const BouncingScrollPhysics(parent: AlwaysScrollableScrollPhysics())
+                  : const ClampingScrollPhysics(parent: AlwaysScrollableScrollPhysics()),
               padding: EdgeInsets.only(
                 top: topPadding,
                 bottom: bottomPadding,
