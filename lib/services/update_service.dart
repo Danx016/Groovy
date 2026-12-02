@@ -1,4 +1,3 @@
-import 'dart:convert';
 import 'dart:io';
 import 'package:dio/dio.dart';
 import 'package:flutter/foundation.dart';
@@ -99,7 +98,7 @@ class ReleaseInfo {
 }
 
 class UpdateService {
-  static String currentVersion = '2.2.15';
+  static String currentVersion = '2.2.16';
   static const MethodChannel _channel = MethodChannel('com.groovy.music/app_updater');
 
   static const String _apiUrl =
@@ -480,53 +479,27 @@ class UpdateService {
         }
       }
       try {
-        final appExePath = Platform.resolvedExecutable;
-        final installerPath = filePath.replaceAll('/', '\\');
-        final targetAppPath = appExePath.replaceAll('/', '\\');
-
-        // Encode PowerShell script as UTF-16LE Base64 so paths with spaces/apostrophes never break.
-        // Wait 2500ms so groovy.exe and native DLLs (mpv, flutter_windows) fully unlock before setup runs.
-        final psScript =
-            'Start-Sleep -Milliseconds 2500; '
-            'Unblock-File -Path "${installerPath.replaceAll('"', '`"')}" -ErrorAction SilentlyContinue; '
-            'Start-Process -FilePath "${installerPath.replaceAll('"', '`"')}" -ArgumentList "/SILENT /SP- /CLOSEAPPLICATIONS /FORCECLOSEAPPLICATIONS" -Wait; '
-            'Start-Process -FilePath "${targetAppPath.replaceAll('"', '`"')}"';
-        final utf16Bytes = <int>[];
-        for (final unit in psScript.codeUnits) {
-          utf16Bytes.add(unit & 0xFF);
-          utf16Bytes.add((unit >> 8) & 0xFF);
-        }
-        final encodedCommand = base64Encode(utf16Bytes);
-
+        final normalizedInstaller = filePath.replaceAll('/', '\\');
+        // Launch Inno Setup directly (no hidden PowerShell wrapper) so Windows
+        // immediately shows the installer progress (and any UAC/SmartScreen prompt),
+        // then exit groovy.exe cleanly so files can be replaced.
         await Process.start(
-          'powershell.exe',
+          normalizedInstaller,
           [
-            '-WindowStyle', 'Hidden',
-            '-NoProfile',
-            '-ExecutionPolicy', 'Bypass',
-            '-EncodedCommand',
-            encodedCommand,
+            '/SILENT',
+            '/SP-',
+            '/CLOSEAPPLICATIONS',
+            '/FORCECLOSEAPPLICATIONS',
           ],
           mode: ProcessStartMode.detached,
         );
-        await Future.delayed(const Duration(milliseconds: 300));
+        await Future.delayed(const Duration(milliseconds: 500));
         exit(0);
-      } catch (_) {
-        try {
-          final normalizedInstaller = filePath.replaceAll('/', '\\');
-          await Process.start(
-            normalizedInstaller,
-            ['/SILENT', '/SP-', '/CLOSEAPPLICATIONS', '/FORCECLOSEAPPLICATIONS'],
-            mode: ProcessStartMode.detached,
-          );
-          await Future.delayed(const Duration(milliseconds: 500));
-          exit(0);
-        } catch (err) {
-          debugPrint('Failed to launch Windows update installer: $err');
-          downloadErrorNotifier.value =
-              'No se pudo ejecutar el instalador. Ábrelo manualmente desde tu carpeta temporal o descarga de GitHub.';
-          return false;
-        }
+      } catch (err) {
+        debugPrint('Failed to launch Windows update installer: $err');
+        downloadErrorNotifier.value =
+            'No se pudo ejecutar el instalador (.exe). Ábrelo manualmente desde: $filePath';
+        return false;
       }
     } else if (!kIsWeb && Platform.isLinux) {
       if (filePath.endsWith('.deb')) {
