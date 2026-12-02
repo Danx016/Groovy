@@ -1297,7 +1297,7 @@ class YtDlpService {
           .replace(queryParameters: queryParams);
 
       final req = await _cloudStreamClient.getUrl(uri).timeout(const Duration(milliseconds: 3000));
-      final resp = await req.close().timeout(const Duration(milliseconds: 5500));
+      final resp = await req.close().timeout(const Duration(milliseconds: 8500));
       if (resp.statusCode == 200) {
         final body = await resp.transform(utf8.decoder).join();
         final json = jsonDecode(body) as Map<String, dynamic>;
