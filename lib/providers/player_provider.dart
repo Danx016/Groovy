@@ -2800,11 +2800,14 @@ class PlayerProvider extends ChangeNotifier with WidgetsBindingObserver {
     _updateAndroidAuto();
     _refreshArtworkUrl().catchError((_) {});
 
-    // Silence previous audio immediately if playing locally so rapid skips feel crisp,
-    // without tearing down the native audio pipeline via stop().
+    // Silence previous audio cleanly before loading next source so rapid skips
+    // never race a trailing pause() against the new track's play().
     try {
       if (_audioPlayer.playing) {
-        unawaited(_audioPlayer.pause().catchError((_) {}));
+        await _audioPlayer
+            .pause()
+            .timeout(const Duration(milliseconds: 120))
+            .catchError((_) {});
       }
     } catch (_) {}
     if (currentGen != _playGeneration) return;
@@ -2990,15 +2993,16 @@ class PlayerProvider extends ChangeNotifier with WidgetsBindingObserver {
           unawaited(_audioPlayer.setVolume(_effectiveVolume));
           unawaited(_applyReplayGain(song));
 
-          try {
-            await _audioPlayer.play();
-          } catch (e) {
+          // just_audio's play() Future may stay pending until pause/completion on Android,
+          // so never block _isLoading=false or recovery checks behind awaiting play().
+          unawaited(_audioPlayer.play().catchError((e) {
             debugPrint('[Player] Error during play(): $e');
-          }
+          }));
           if (currentGen != _playGeneration) return;
           if (_lastUserPauseTime != null && _lastUserPauseTime!.isAfter(playStartTime)) {
             _isPlaying = false;
             _isLoading = false;
+            _checkAndEmitBuffering();
             _loadingWatchdogTimer?.cancel();
             unawaited(_audioPlayer.pause().catchError((_) {}));
             notifyListeners();
@@ -3006,13 +3010,14 @@ class PlayerProvider extends ChangeNotifier with WidgetsBindingObserver {
           }
           _isPlaying = true;
           _isLoading = false;
+          _checkAndEmitBuffering();
           _loadingWatchdogTimer?.cancel();
           _manageDesktopPositionTimer();
           notifyListeners();
 
-          // Safety check: if native player stayed paused/idle after play(), re-trigger play()
+          // Safety check: if native player stayed paused/ready/idle after play(), re-trigger play()
           // so the user never has to manually press Pause -> Play.
-          Future.delayed(const Duration(milliseconds: 150), () {
+          Future.delayed(const Duration(milliseconds: 180), () {
             if (currentGen == _playGeneration &&
                 _isPlaying &&
                 !_audioPlayer.playing &&
@@ -3020,16 +3025,17 @@ class PlayerProvider extends ChangeNotifier with WidgetsBindingObserver {
               _audioPlayer.play().catchError((_) {});
             }
           });
-          Future.delayed(const Duration(milliseconds: 500), () async {
+          Future.delayed(const Duration(milliseconds: 700), () async {
             if (currentGen == _playGeneration &&
                 _isPlaying &&
                 !_audioPlayer.playing &&
-                _lastUserPauseTime == null &&
-                _audioPlayer.processingState == ProcessingState.idle) {
-              debugPrint('[Player] Auto-recovering silent idle state after play()...');
-              await _prepareCurrentSong();
+                _lastUserPauseTime == null) {
+              if (_audioPlayer.processingState == ProcessingState.idle) {
+                debugPrint('[Player] Auto-recovering silent idle state after play()...');
+                await _prepareCurrentSong();
+              }
               if (currentGen == _playGeneration && _isPlaying && _lastUserPauseTime == null) {
-                await _audioPlayer.play().catchError((_) {});
+                unawaited(_audioPlayer.play().catchError((_) {}));
               }
             }
           });
@@ -3127,13 +3133,12 @@ class PlayerProvider extends ChangeNotifier with WidgetsBindingObserver {
           await _applyReplayGain(song);
           await _audioPlayer.setVolume(_effectiveVolume);
 
-          try {
-            await _audioPlayer.play();
-          } catch (e) {
+          unawaited(_audioPlayer.play().catchError((e) {
             debugPrint('[Player] Error during play(): $e');
-          }
+          }));
           _isPlaying = true;
           _isLoading = false;
+          _checkAndEmitBuffering();
           _loadingWatchdogTimer?.cancel();
           _manageDesktopPositionTimer();
           notifyListeners();
