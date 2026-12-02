@@ -57,6 +57,14 @@ class ReleaseInfo {
     return exeAsset?.browserDownloadUrl;
   }
 
+  String? get windowsMsixDownloadUrl {
+    final msixAsset = assets.cast<ReleaseAsset?>().firstWhere(
+          (a) => a?.name.toLowerCase().endsWith('.msix') ?? false,
+          orElse: () => null,
+        );
+    return msixAsset?.browserDownloadUrl;
+  }
+
   String? get debDownloadUrl {
     final debAsset = assets.cast<ReleaseAsset?>().firstWhere(
           (a) => a?.name.toLowerCase().endsWith('.deb') ?? false,
@@ -91,7 +99,7 @@ class ReleaseInfo {
 }
 
 class UpdateService {
-  static String currentVersion = '2.2.12';
+  static String currentVersion = '2.2.13';
   static const MethodChannel _channel = MethodChannel('com.groovy.music/app_updater');
 
   static const String _apiUrl =
@@ -134,10 +142,18 @@ class UpdateService {
     } catch (_) {}
   }
 
+  static bool get isWindowsMsix =>
+      !kIsWeb &&
+      Platform.isWindows &&
+      Platform.resolvedExecutable.toLowerCase().contains('windowsapps');
+
   /// Returns the standardized installer filename for this platform and version
   static String getInstallerFileName(ReleaseInfo release) {
     final v = cleanVersion(release.version);
     if (!kIsWeb && Platform.isWindows) {
+      if (isWindowsMsix && release.windowsMsixDownloadUrl != null) {
+        return 'Groovy-Update-v$v.msix';
+      }
       return 'Groovy-Update-v$v-Setup.exe';
     } else if (!kIsWeb && Platform.isLinux) {
       if (release.debDownloadUrl != null) {
@@ -170,6 +186,13 @@ class UpdateService {
 
   static ReleaseAsset? _assetForCurrentPlatform(ReleaseInfo release) {
     if (!kIsWeb && Platform.isWindows) {
+      if (isWindowsMsix) {
+        final msix = release.assets.cast<ReleaseAsset?>().firstWhere(
+              (a) => a?.name.toLowerCase().endsWith('.msix') ?? false,
+              orElse: () => null,
+            );
+        if (msix != null) return msix;
+      }
       return release.assets.cast<ReleaseAsset?>().firstWhere(
             (a) => a?.name.toLowerCase().endsWith('.exe') ?? false,
             orElse: () => null,
@@ -210,7 +233,8 @@ class UpdateService {
         final header = await raf.read(2);
         if (header.length < 2) return false;
         final lowerPath = file.path.toLowerCase();
-        if (lowerPath.endsWith('.apk') && (header[0] != 0x50 || header[1] != 0x4B)) {
+        if ((lowerPath.endsWith('.apk') || lowerPath.endsWith('.msix')) &&
+            (header[0] != 0x50 || header[1] != 0x4B)) {
           return false; // PK zip header
         }
         if (lowerPath.endsWith('.exe') && (header[0] != 0x4D || header[1] != 0x5A)) {
@@ -440,15 +464,32 @@ class UpdateService {
         return false;
       }
     } else if (!kIsWeb && Platform.isWindows) {
+      if (filePath.toLowerCase().endsWith('.msix')) {
+        try {
+          await Process.start(
+            'explorer.exe',
+            [filePath.replaceAll('/', '\\')],
+            mode: ProcessStartMode.detached,
+          );
+          return true;
+        } catch (err) {
+          debugPrint('Failed to open MSIX installer: $err');
+          downloadErrorNotifier.value =
+              'No se pudo abrir el paquete MSIX. Intenta descargar la actualización desde GitHub.';
+          return false;
+        }
+      }
       try {
         final appExePath = Platform.resolvedExecutable;
         final installerPath = filePath.replaceAll('/', '\\');
         final targetAppPath = appExePath.replaceAll('/', '\\');
 
-        // Encode PowerShell script as UTF-16LE Base64 so paths with spaces/apostrophes never break
+        // Encode PowerShell script as UTF-16LE Base64 so paths with spaces/apostrophes never break.
+        // Wait 2500ms so groovy.exe and native DLLs (mpv, flutter_windows) fully unlock before setup runs.
         final psScript =
-            'Start-Sleep -Milliseconds 1200; '
-            'Start-Process -FilePath "${installerPath.replaceAll('"', '`"')}" -ArgumentList "/SILENT /SP- /SUPPRESSMSGBOXES /FORCECLOSEAPPLICATIONS" -Wait; '
+            'Start-Sleep -Milliseconds 2500; '
+            'Unblock-File -Path "${installerPath.replaceAll('"', '`"')}" -ErrorAction SilentlyContinue; '
+            'Start-Process -FilePath "${installerPath.replaceAll('"', '`"')}" -ArgumentList "/SILENT /SP- /CLOSEAPPLICATIONS /FORCECLOSEAPPLICATIONS" -Wait; '
             'Start-Process -FilePath "${targetAppPath.replaceAll('"', '`"')}"';
         final utf16Bytes = <int>[];
         for (final unit in psScript.codeUnits) {
@@ -475,7 +516,7 @@ class UpdateService {
           final normalizedInstaller = filePath.replaceAll('/', '\\');
           await Process.start(
             normalizedInstaller,
-            ['/SILENT', '/SP-', '/SUPPRESSMSGBOXES', '/FORCECLOSEAPPLICATIONS'],
+            ['/SILENT', '/SP-', '/CLOSEAPPLICATIONS', '/FORCECLOSEAPPLICATIONS'],
             mode: ProcessStartMode.detached,
           );
           await Future.delayed(const Duration(milliseconds: 500));
@@ -565,7 +606,9 @@ class UpdateService {
 
     final String? downloadUrl;
     if (!kIsWeb && Platform.isWindows) {
-      downloadUrl = release.windowsSetupDownloadUrl ?? release.htmlUrl;
+      downloadUrl = (isWindowsMsix ? release.windowsMsixDownloadUrl : null) ??
+          release.windowsSetupDownloadUrl ??
+          release.htmlUrl;
     } else if (!kIsWeb && Platform.isLinux) {
       if (release.debDownloadUrl != null) {
         downloadUrl = release.debDownloadUrl;
