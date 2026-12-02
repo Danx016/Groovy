@@ -99,7 +99,7 @@ class ReleaseInfo {
 }
 
 class UpdateService {
-  static String currentVersion = '2.2.13';
+  static String currentVersion = '2.2.14';
   static const MethodChannel _channel = MethodChannel('com.groovy.music/app_updater');
 
   static const String _apiUrl =

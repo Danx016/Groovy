@@ -324,8 +324,13 @@ class _NowPlayingScreenState extends State<NowPlayingScreen> {
         _lyricsDebounceTimer = Timer(const Duration(milliseconds: 450), () {
           if (mounted) _fetchLyrics();
         });
-      } else if (!isSongChange && _fetchedLyrics.isEmpty && !hasCachedLyrics && !_isFetchingLyrics) {
-        _lyricsDebounceTimer ??= Timer(const Duration(milliseconds: 300), () {
+      } else if (!isSongChange &&
+          _fetchedLyrics.isEmpty &&
+          !hasCachedLyrics &&
+          !alreadyChecked &&
+          !_isFetchingLyrics &&
+          !(_lyricsDebounceTimer?.isActive ?? false)) {
+        _lyricsDebounceTimer = Timer(const Duration(milliseconds: 300), () {
           if (mounted) _fetchLyrics();
         });
       }

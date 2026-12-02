@@ -5,6 +5,7 @@ import 'package:flutter/foundation.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../models/models.dart';
 import 'youtube_service.dart';
+import 'ytdlp_service.dart';
 
 abstract class _W {
   static const double artistAffinity = 0.28;
@@ -226,6 +227,7 @@ class RecommendationService extends ChangeNotifier {
       }
       if (res.songs.isNotEmpty) {
         _dynamicRecommendations = res.songs;
+        YtDlpService().prewarmCloudBatch(res.songs.take(6).map((s) => s.id).toList());
         notifyListeners();
       }
     } catch (e) {

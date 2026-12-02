@@ -136,8 +136,13 @@ class _RightSidebarState extends State<RightSidebar> {
 
     final isSameSong = NowPlayingScreen.isSameTrack(_lastSong, song);
 
-    if (isSameSong && _lyrics.isNotEmpty) {
-      return;
+    if (isSameSong) {
+      if (_lyrics.isNotEmpty ||
+          _isFetchingLyrics ||
+          (_lyricsDebounceTimer?.isActive ?? false) ||
+          _hasCheckedLyrics(song)) {
+        return;
+      }
     }
     _lastSong = song;
 

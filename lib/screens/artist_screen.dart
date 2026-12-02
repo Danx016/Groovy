@@ -771,7 +771,7 @@ class _ArtistScreenState extends State<ArtistScreen> {
               child: Opacity(
                 opacity: isDark ? 0.36 : 0.28,
                 child: ImageFiltered(
-                  imageFilter: ImageFilter.blur(sigmaX: 55, sigmaY: 55),
+                  imageFilter: ImageFilter.blur(sigmaX: 24, sigmaY: 24),
                   child: cover.startsWith('http')
                       ? CachedNetworkImage(
                           imageUrl: cover,

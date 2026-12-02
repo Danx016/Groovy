@@ -266,6 +266,16 @@ class YtDlpService {
               }
             });
           }
+          // For any top 2 IDs that weren't cached on the VPS yet (cold miss for a new user),
+          // warm them locally in the background Isolate so tapping them is 0ms.
+          int localWarmed = 0;
+          for (final id in valid) {
+            if (localWarmed >= 2) break;
+            if (!_streamInfoCache.containsKey(id)) {
+              warmUpStreamCache(id);
+              localWarmed++;
+            }
+          }
         } else {
           await resp.drain<void>();
         }
