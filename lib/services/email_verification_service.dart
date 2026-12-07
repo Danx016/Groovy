@@ -19,20 +19,20 @@ class EmailVerificationService {
   // 2. Usuario SMTP generado en la consola de Oracle Cloud:
   //    (Perfil -> Configuración de usuario -> Credenciales SMTP -> Generar)
   //    Tiene un formato similar a: ocid1.user.oc1..aaaaaaa...
-  static const String ociSmtpUser = '';
+  static const String ociSmtpUser = String.fromEnvironment('OCI_SMTP_USER', defaultValue: '');
 
   // 3. Contraseña SMTP generada en Oracle Cloud (no es tu clave personal de Oracle):
-  static const String ociSmtpPass = '';
+  static const String ociSmtpPass = String.fromEnvironment('OCI_SMTP_PASS', defaultValue: '');
 
   // 4. Remitente Aprobado (Approved Sender) configurado en OCI Email Delivery:
   //    Ej: 'noreply@tudominio.com' o el correo verificado en la consola.
-  static const String ociSenderEmail = 'noreply@groovy.app';
+  static const String ociSenderEmail = String.fromEnvironment('OCI_SENDER_EMAIL', defaultValue: 'noreply@groovy.app');
 
   // ===========================================================================
-  // CONFIGURACIÓN DE RESPALDO (GMAIL SMTP)
+  // CONFIGURACIÓN DE RESPALDO (GMAIL SMTP - solo vía --dart-define)
   // ===========================================================================
-  static const String gmailUser = '';
-  static const String gmailPass = ''; // App password de Google
+  static const String gmailUser = String.fromEnvironment('GMAIL_SMTP_USER', defaultValue: '');
+  static const String gmailPass = String.fromEnvironment('GMAIL_SMTP_PASS', defaultValue: '');
 
   /// Genera un código OTP criptográficamente seguro de 6 dígitos
   static String generateOtp() {
@@ -79,13 +79,19 @@ class EmailVerificationService {
       }
     }
 
-    // 2. Respaldo: Enviar vía Gmail SMTP
+    // 2. Respaldo: Enviar vía Gmail SMTP (si fue configurado vía --dart-define)
+    final hasGmailConfig = gmailUser.trim().isNotEmpty && gmailPass.trim().isNotEmpty;
+    if (!hasGmailConfig) {
+      debugPrint('[EmailVerification] No hay credenciales SMTP configuradas.');
+      return false;
+    }
+
     try {
-      debugPrint('[EmailVerification] Enviando correo vía Gmail SMTP ($gmailUser)...');
-      final gmailServer = gmail(gmailUser, gmailPass.replaceAll(' ', ''));
+      debugPrint('[EmailVerification] Enviando correo vía Gmail SMTP...');
+      final gmailServer = gmail(gmailUser.trim(), gmailPass.replaceAll(' ', ''));
 
       final gmailMessage = Message()
-        ..from = Address(gmailUser, 'Groovy')
+        ..from = Address(gmailUser.trim(), 'Groovy')
         ..recipients.add(cleanRecipient)
         ..subject = 'Tu código de seguridad de Groovy: $code'
         ..html = htmlContent;
