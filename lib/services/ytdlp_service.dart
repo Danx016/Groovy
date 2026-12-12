@@ -7,6 +7,8 @@ import 'package:flutter/services.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:youtube_explode_dart/youtube_explode_dart.dart' as yt;
 import '../utils/song_title_utils.dart';
+import 'innertube_pc_sidecar.dart';
+import 'innertube_stream_resolver.dart';
 
 List<Map<String, dynamic>> _decodeJsonList(String jsonStr) {
   final list = jsonDecode(jsonStr) as List<dynamic>;
@@ -822,7 +824,6 @@ class YtDlpService {
   // ── Binary Detection & Auto-Updater (Desktop) ──────────────────────────────
 
   bool _isUpdating = false;
-  DateTime? _lastAutoRecoveryAttempt;
 
   bool get isUpdating => _isUpdating;
   String? get detectedYtDlpPath => _detectedYtDlpPath;
@@ -858,20 +859,6 @@ class YtDlpService {
         return false;
       }));
     }
-  }
-
-  void _triggerAutoRecovery() {
-    if (kIsWeb || Platform.isAndroid || Platform.isIOS || _isUpdating) return;
-    final now = DateTime.now();
-    if (_lastAutoRecoveryAttempt != null && now.difference(_lastAutoRecoveryAttempt!) < const Duration(hours: 1)) {
-      return; // Prevent spamming GitHub API if an unresolvable network issue occurs
-    }
-    _lastAutoRecoveryAttempt = now;
-    debugPrint('[yt-dlp] Triggering background auto-recovery / update check...');
-    updateYtDlp().catchError((err) {
-      debugPrint('[yt-dlp] Auto-recovery update error: $err');
-      return false;
-    });
   }
 
   /// Checks and updates yt-dlp binary from official GitHub releases.
@@ -1264,7 +1251,7 @@ class YtDlpService {
       }
     }
 
-    final future = _doResolveStreamInfo(cleanId);
+    final future = _doResolveStreamInfo(cleanId, forceRefresh: forceRefresh);
     _inFlightResolutions[cleanId] = future;
     try {
       return await future;
@@ -1318,233 +1305,72 @@ class YtDlpService {
     return null;
   }
 
-  Future<YtStreamInfo> _doResolveStreamInfo(String cleanId) async {
-    // Helper to race Oracle Cloud Fast-Stream API in parallel with local FastDart
-    void startCloudRace(Completer<YtStreamInfo> completer) {
-      unawaited(() async {
-        try {
-          final cloudInfo = await queryCloudStreamEndpoint(cleanId);
-          if (cloudInfo != null && cloudInfo.url.isNotEmpty && !completer.isCompleted) {
-            // iOS AVPlayer cannot natively play WebM/Opus; skip webm cloud URLs on iOS so AAC/M4A wins.
-            if (!kIsWeb && Platform.isIOS) {
-              final isWebm = cloudInfo.ext.toLowerCase() == 'webm' ||
-                  cloudInfo.url.contains('mime=audio%2Fwebm');
-              if (isWebm) return;
-            }
-            _streamInfoCache[cleanId] = cloudInfo;
-            _streamCacheTime[cleanId] = DateTime.now();
-            debugPrint('[yt-dlp] ⚡ Resolved $cleanId via Oracle Cloud Fast-Stream API!');
-            completer.complete(cloudInfo);
-          }
-        } catch (_) {}
-      }());
-    }
+  Future<YtStreamInfo> _doResolveStreamInfo(String cleanId, {bool forceRefresh = false}) async {
+    // ── ANDROID: Native Kotlin InnerTubeX + NewPipeExtractor + BotGuard (t=0ms) ──
+    if (!kIsWeb && Platform.isAndroid) {
+      final jsonStr = await _androidChannel.invokeMethod<String>('getStreamUrl', {
+        'videoId': cleanId,
+        'forceRefresh': forceRefresh,
+      }).timeout(const Duration(seconds: 18));
 
-    // ── DESKTOP (Windows / macOS / Linux) ──────────────────────────────────
-    if (!kIsWeb && (Platform.isWindows || Platform.isLinux || Platform.isMacOS)) {
-      final completer = Completer<YtStreamInfo>();
-
-      // 0. FAST CLOUD RACE at t=0ms (118-300ms when cached on VPS, zero main-thread CPU)
-      startCloudRace(completer);
-
-      // 1. BACKGROUND ISOLATE FAST-PATH: Pure-Dart Innertube in a separate Isolate
-      // Starts at 120ms with ZERO main-thread UI blocking!
-      unawaited(() async {
-        await Future.delayed(const Duration(milliseconds: 120));
-        if (completer.isCompleted) return;
-        final info = await _resolveViaFastDartIsolate(
-          cleanId,
-          preferTv: true,
-          preferMp4: true,
-          isDesktop: true,
-          isAndroid: false,
-        );
-        if (info != null && info.url.isNotEmpty && !completer.isCompleted) {
+      if (jsonStr != null && jsonStr.isNotEmpty) {
+        final data = jsonDecode(jsonStr) as Map<String, dynamic>;
+        final url = data['url'] as String? ?? '';
+        if (url.isNotEmpty && url.startsWith('http')) {
+          final rawHeaders = (data['headers'] ?? data['http_headers']) as Map<String, dynamic>? ?? {};
+          final headers = rawHeaders.map((k, v) => MapEntry(k.toString(), v.toString()));
+          final ext = data['ext'] as String? ?? 'mp4';
+          final info = YtStreamInfo(url: url, headers: headers, ext: ext);
           _streamInfoCache[cleanId] = info;
           _streamCacheTime[cleanId] = DateTime.now();
-          debugPrint('[yt-dlp/Desktop] ⚡ Resolved $cleanId via FastDart Isolate');
-          completer.complete(info);
+          debugPrint('[InnerTubeX/Android] ⚡ Resolved $cleanId');
+          return info;
         }
-      }());
-
-      // 2. SUBPROCESS PATH: yt-dlp binary (starts after 800ms if Cloud/FastDart haven't finished)
-      unawaited(() async {
-        await Future.delayed(const Duration(milliseconds: 800));
-        if (completer.isCompleted) return;
-        final targetUrl = cleanId.startsWith('http') ? cleanId : 'https://www.youtube.com/watch?v=$cleanId';
-        try {
-          final result = await _runYtDlp([
-            '-j',
-            '-f',
-            'ba/b[acodec!=none]/bestaudio/best',
-            '--no-playlist',
-            '--extractor-args',
-            'youtube:player_client=android,web;skip=translated_subs,comments,webpage,dash,hls,storyboards,thumbnails',
-            '--no-warnings',
-            '--no-check-certificates',
-            targetUrl,
-          ], timeout: const Duration(seconds: 8));
-
-          if (result != null && result.exitCode == 0 && !completer.isCompleted) {
-            final json = jsonDecode(result.stdout.toString().trim()) as Map<String, dynamic>;
-            final url = json['url'] as String?;
-            if (url != null && url.isNotEmpty) {
-              final rawHeaders = json['http_headers'] as Map<String, dynamic>? ?? {};
-              final headers = rawHeaders.map((k, v) => MapEntry(k.toString(), v.toString()));
-              if (!headers.containsKey('User-Agent') || headers['User-Agent']!.isEmpty) {
-                headers['User-Agent'] = 'com.google.android.youtube/17.36.4 (Linux; U; Android 12; GB) gzip';
-              }
-              final ext = json['ext'] as String? ?? 'mp4';
-              final info = YtStreamInfo(url: url, headers: headers, ext: ext);
-              _streamInfoCache[cleanId] = info;
-              _streamCacheTime[cleanId] = DateTime.now();
-              debugPrint('[yt-dlp/Desktop] ✅ Resolved $cleanId via subprocess in parallel');
-              completer.complete(info);
-              return;
-            }
-          }
-        } catch (_) {}
-
-        if (!completer.isCompleted) {
-          _triggerAutoRecovery();
-          try {
-            final fallback = await _fallbackClient.videos.streamsClient
-                .getManifest(cleanId, ytClients: [
-                  yt.YoutubeApiClient.tv,
-                  yt.YoutubeApiClient.android,
-                  yt.YoutubeApiClient.ios,
-                ])
-                .timeout(const Duration(seconds: 8));
-            if (fallback.audioOnly.isNotEmpty && !completer.isCompleted) {
-              final best = _selectBestAudioStream(fallback.audioOnly, preferTv: true);
-              final url = best.url.toString();
-              final isAndroid = url.contains('c=ANDROID');
-              final isIos = url.contains('c=IOS');
-              final userAgent = isAndroid
-                  ? 'com.google.android.youtube/17.36.4 (Linux; U; Android 12; GB) gzip'
-                  : isIos
-                      ? 'com.google.ios.youtube/17.36.4 (iPhone14,3; U; CPU iOS 15_6 like Mac OS X)'
-                      : 'Mozilla/5.0 (SMART-TV; LINUX; Tizen 6.0) AppleWebKit/538.1 (KHTML, like Gecko) Version/6.0 TV Safari/538.1';
-              final info = YtStreamInfo(
-                url: url,
-                headers: {
-                  'User-Agent': userAgent,
-                  'Origin': 'https://www.youtube.com',
-                  'Referer': 'https://www.youtube.com/',
-                },
-                ext: best.container.name,
-              );
-              completer.complete(info);
-              return;
-            }
-          } catch (_) {
-            resetFallbackClient();
-          }
-          if (!completer.isCompleted) {
-            completer.completeError(Exception('All Desktop stream extraction methods exhausted for $cleanId'));
-          }
-        }
-      }());
-
-      return completer.future;
+      }
+      throw Exception('Failed to resolve Android stream via InnerTubeX for $cleanId');
     }
 
-    // ── MOBILE (Android & iOS): Cloud + FastDart (+ Chaquopy on Android) ───
-    if (!kIsWeb && (Platform.isAndroid || Platform.isIOS)) {
-      final completer = Completer<YtStreamInfo>();
+    // ── DESKTOP / iOS: BitChord JVM Sidecar (PC) -> Direct InnerTube (Dart) ──
+    if (!kIsWeb) {
+      final isDesktop = Platform.isWindows || Platform.isLinux || Platform.isMacOS;
+      final preferMp4 = isDesktop || Platform.isIOS;
 
-      // 0. FAST CLOUD RACE at t=0ms (118-300ms when cached on VPS, zero main-thread CPU)
-      startCloudRace(completer);
-
-      // 1. BACKGROUND ISOLATE FAST-PATH: Pure-Dart Innertube in a separate Isolate (0ms UI freeze)
-      unawaited(() async {
-        await Future.delayed(const Duration(milliseconds: 120));
-        if (completer.isCompleted) return;
-        final info = await _resolveViaFastDartIsolate(
+      if (isDesktop) {
+        final sidecarInfo = await InnerTubePcSidecar.resolve(
           cleanId,
-          preferTv: false,
-          preferMp4: Platform.isIOS,
-          isDesktop: false,
-          isAndroid: Platform.isAndroid,
+          forceRefresh: forceRefresh,
         );
-        if (info != null && info.url.isNotEmpty && !completer.isCompleted) {
-          _streamInfoCache[cleanId] = info;
+        if (sidecarInfo != null && sidecarInfo.url.isNotEmpty) {
+          _streamInfoCache[cleanId] = sidecarInfo;
           _streamCacheTime[cleanId] = DateTime.now();
-          debugPrint('[yt-dlp/Mobile] ⚡ Resolved $cleanId via FastDart Isolate');
-          completer.complete(info);
+          return sidecarInfo;
         }
-      }());
+      }
 
-      // 2. FALLBACK (Chaquopy on Android after 800ms, or secondary FastDart on iOS/Android)
-      unawaited(() async {
-        await Future.delayed(const Duration(milliseconds: 800));
-        if (completer.isCompleted) return;
-        if (Platform.isAndroid) {
-          try {
-            final jsonStr = await _androidChannel
-                .invokeMethod<String>('getStreamUrl', {'videoId': cleanId})
-                .timeout(const Duration(seconds: 8));
-            if (jsonStr != null && jsonStr.isNotEmpty && !completer.isCompleted) {
-              final data = jsonDecode(jsonStr) as Map<String, dynamic>;
-              final url = data['url'] as String? ?? '';
-              if (url.isNotEmpty && url.startsWith('http')) {
-                final rawHeaders = (data['headers'] ?? data['http_headers']) as Map<String, dynamic>? ?? {};
-                final headers = rawHeaders.map((k, v) => MapEntry(k.toString(), v.toString()));
-                final ext = data['ext'] as String? ?? 'mp4';
-                final info = YtStreamInfo(url: url, headers: headers, ext: ext);
-                _streamInfoCache[cleanId] = info;
-                _streamCacheTime[cleanId] = DateTime.now();
-                debugPrint('[yt-dlp/Android Python] ✅ Resolved $cleanId via Chaquopy');
-                completer.complete(info);
-                return;
-              }
-            }
-          } catch (_) {}
-        }
+      final directInfo = await InnerTubeStreamResolver.resolve(
+        cleanId,
+        preferMp4: preferMp4,
+      );
+      if (directInfo != null && directInfo.url.isNotEmpty) {
+        _streamInfoCache[cleanId] = directInfo;
+        _streamCacheTime[cleanId] = DateTime.now();
+        return directInfo;
+      }
 
-        if (!completer.isCompleted) {
-          try {
-            final fallback = await _fallbackClient.videos.streamsClient
-                .getManifest(cleanId, ytClients: [
-                  yt.YoutubeApiClient.tv,
-                  yt.YoutubeApiClient.android,
-                  yt.YoutubeApiClient.ios,
-                ])
-                .timeout(const Duration(seconds: 8));
-            if (fallback.audioOnly.isNotEmpty && !completer.isCompleted) {
-              final best = _selectBestAudioStream(fallback.audioOnly);
-              final url = best.url.toString();
-              final isAndroid = url.contains('c=ANDROID');
-              final isIos = url.contains('c=IOS');
-              final userAgent = isAndroid
-                  ? 'com.google.android.youtube/17.36.4 (Linux; U; Android 12; GB) gzip'
-                  : isIos
-                      ? 'com.google.ios.youtube/17.36.4 (iPhone14,3; U; CPU iOS 15_6 like Mac OS X)'
-                      : 'Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Mobile Safari/537.36';
-              final info = YtStreamInfo(
-                url: url,
-                headers: {
-                  'User-Agent': userAgent,
-                  'Origin': 'https://www.youtube.com',
-                  'Referer': 'https://www.youtube.com/',
-                },
-                ext: best.container.name,
-              );
-              _streamInfoCache[cleanId] = info;
-              _streamCacheTime[cleanId] = DateTime.now();
-              completer.complete(info);
-              return;
-            }
-          } catch (_) {
-            resetFallbackClient();
-          }
-          if (!completer.isCompleted) {
-            completer.completeError(Exception('Failed to resolve Android stream for $cleanId'));
-          }
-        }
-      }());
-
-      return completer.future;
+      // Secondary fallback: youtube_explode_dart Isolate (for ciphered streams)
+      final info = await _resolveViaFastDartIsolate(
+        cleanId,
+        preferTv: isDesktop,
+        preferMp4: preferMp4,
+        isDesktop: isDesktop,
+        isAndroid: false,
+      );
+      if (info != null && info.url.isNotEmpty) {
+        _streamInfoCache[cleanId] = info;
+        _streamCacheTime[cleanId] = DateTime.now();
+        debugPrint('[InnerTube/DartFallback] ⚡ Resolved $cleanId');
+        return info;
+      }
     }
 
     // Fallback: Pure-Dart Innertube via TV, iOS, and Android clients

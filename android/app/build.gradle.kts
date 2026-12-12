@@ -2,7 +2,6 @@ plugins {
     id("com.android.application")
     id("kotlin-android")
     id("dev.flutter.flutter-gradle-plugin")
-    id("com.chaquo.python")
 }
 
 import java.util.Properties
@@ -22,6 +21,7 @@ android {
     ndkVersion = flutter.ndkVersion
 
     compileOptions {
+        isCoreLibraryDesugaringEnabled = true
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
     }
@@ -76,18 +76,21 @@ android {
     }
 }
 
-chaquopy {
-    defaultConfig {
-        version = "3.11"
-        pip {
-            install("yt-dlp")
-        }
-    }
-}
-
 dependencies {
+    coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.4")
     implementation("androidx.media:media:1.7.0")
     implementation("androidx.core:core-ktx:1.13.1")
+    implementation("androidx.collection:collection-ktx:1.4.5")
+
+    // Native InnerTubeX + NewPipeExtractor stream resolution (replaces Chaquopy/yt-dlp)
+    implementation("com.github.MetrolistGroup.innertubex:innertubex:v0.7.0")
+    implementation("com.github.TeamNewPipe:NewPipeExtractor:v0.26.3")
+    implementation("io.ktor:ktor-client-core:3.5.2")
+    implementation("io.ktor:ktor-client-okhttp:3.5.2")
+    implementation("io.ktor:ktor-client-content-negotiation:3.5.2")
+    implementation("io.ktor:ktor-serialization-kotlinx-json:3.5.2")
+    implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.11.0")
+    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.2")
 }
 
 flutter {

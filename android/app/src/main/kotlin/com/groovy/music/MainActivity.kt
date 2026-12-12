@@ -10,8 +10,7 @@ import android.os.Environment
 import android.provider.MediaStore
 import android.view.KeyEvent
 import android.view.Surface
-import com.chaquo.python.Python
-import com.chaquo.python.android.AndroidPlatform
+import com.groovy.music.innertube.StreamResolver
 import com.ryanheise.audioservice.AudioServiceFragmentActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
@@ -176,20 +175,7 @@ class MainActivity : AudioServiceFragmentActivity() {
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
 
-        try {
-            if (!Python.isStarted()) {
-                Python.start(AndroidPlatform(this))
-            }
-            CoroutineScope(Dispatchers.IO).launch {
-                try {
-                    val py = Python.getInstance()
-                    val helper = py.getModule("ytdlp_helper")
-                    helper.callAttr("warmup")
-                } catch (_: Exception) {}
-            }
-        } catch (e: Exception) {
-            e.printStackTrace()
-        }
+        StreamResolver.init(applicationContext)
 
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "com.groovy.music/display").setMethodCallHandler { call, result ->
             when (call.method) {
@@ -206,36 +192,15 @@ class MainActivity : AudioServiceFragmentActivity() {
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, CHANNEL).setMethodCallHandler { call, result ->
             CoroutineScope(Dispatchers.IO).launch {
                 try {
-                    val py = Python.getInstance()
-                    val helper = py.getModule("ytdlp_helper")
                     when (call.method) {
                         "getStreamUrl" -> {
                             val videoId = call.argument<String>("videoId") ?: ""
-                            val url = helper.callAttr("get_stream_url", videoId).toString()
-                            withContext(Dispatchers.Main) { result.success(url) }
-                        }
-                        "search" -> {
-                            val query = call.argument<String>("query") ?: ""
-                            val limit = call.argument<Int>("limit") ?: 25
-                            val json = helper.callAttr("search", query, limit).toString()
+                            val forceRefresh = call.argument<Boolean>("forceRefresh") ?: false
+                            val json = StreamResolver.resolveJson(videoId, forceRefresh)
                             withContext(Dispatchers.Main) { result.success(json) }
                         }
-                        "searchDual" -> {
-                            val query = call.argument<String>("query") ?: ""
-                            val limit = call.argument<Int>("limit") ?: 20
-                            val json = helper.callAttr("search_dual", query, limit).toString()
-                            withContext(Dispatchers.Main) { result.success(json) }
-                        }
-                        "getVideoInfo" -> {
-                            val videoId = call.argument<String>("videoId") ?: ""
-                            val json = helper.callAttr("get_video_info", videoId).toString()
-                            withContext(Dispatchers.Main) { result.success(json) }
-                        }
-                        "getPlaylist" -> {
-                            val playlistId = call.argument<String>("playlistId") ?: ""
-                            val limit = call.argument<Int>("limit") ?: 100
-                            val json = helper.callAttr("get_playlist", playlistId, limit).toString()
-                            withContext(Dispatchers.Main) { result.success(json) }
+                        "search", "searchDual", "getVideoInfo", "getPlaylist" -> {
+                            withContext(Dispatchers.Main) { result.success(null) }
                         }
                         "isAvailable" -> {
                             withContext(Dispatchers.Main) { result.success(true) }
@@ -246,7 +211,7 @@ class MainActivity : AudioServiceFragmentActivity() {
                     }
                 } catch (e: Exception) {
                     withContext(Dispatchers.Main) {
-                        result.error("YTDLP_ERROR", e.message, e.stackTraceToString())
+                        result.error("STREAM_RESOLVE_ERROR", e.message, e.stackTraceToString())
                     }
                 }
             }

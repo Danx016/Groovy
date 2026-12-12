@@ -4,7 +4,7 @@
     "description": "The best free music streaming player with Apple Music-style UI. Stream your music library on any device.",
     "start_url": "/",
     "display": "standalone",
-    "background_color": "#1C1C1E",
+    "background_color": "#000000",
     "theme_color": "#FA243C",
     "orientation": "portrait-primary",
     "scope": "/",

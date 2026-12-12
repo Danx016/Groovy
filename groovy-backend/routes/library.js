@@ -40,6 +40,10 @@ router.get('/favorites', async (req, res) => {
       [req.user.id]
     );
 
+    if (rows.length > 0) {
+      try { require('./stream').prewarmTracks(rows.slice(0, 10)).catch(() => {}); } catch (_) {}
+    }
+
     return res.json({
       success: true,
       favorites: rows,
@@ -345,6 +349,10 @@ router.get('/history', async (req, res) => {
       'SELECT song_id as id, title, artist, album, cover_art as coverArt, duration, played_at FROM playback_history WHERE user_id = ? ORDER BY played_at DESC LIMIT ?',
       [req.user.id, limit]
     );
+
+    if (rows.length > 0) {
+      try { require('./stream').prewarmTracks(rows.slice(0, 10)).catch(() => {}); } catch (_) {}
+    }
 
     return res.json({
       success: true,

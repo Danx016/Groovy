@@ -6,9 +6,20 @@
 -keep class io.flutter.** { *; }
 -keep class io.flutter.plugins.** { *; }
 
-# Chaquopy (Python runtime)
--keep class com.chaquo.python.** { *; }
--dontwarn com.chaquo.python.**
+# Native StreamResolver (InnerTubeX + NewPipeExtractor + PoTokenWebView)
+-keep class com.groovy.music.innertube.** { *; }
+-keepclassmembers class * {
+    @android.webkit.JavascriptInterface <methods>;
+}
+-keep class com.metrolist.innertubex.** { *; }
+-keep class org.schabi.newpipe.** { *; }
+-keepattributes *Annotation*,InnerClasses
+-dontwarn org.mozilla.javascript.**
+-dontwarn org.jsoup.**
+-dontwarn javax.naming.**
+-dontwarn java.lang.management.**
+-dontwarn io.ktor.**
+-dontwarn kotlinx.serialization.**
 
 # Audio Service and Just Audio
 -keep class com.ryanheise.audioservice.** { *; }

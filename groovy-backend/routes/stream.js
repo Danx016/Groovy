@@ -11,6 +11,29 @@ const MAX_CACHE_ENTRIES = 3000;
 const CACHE_FILE = path.resolve(__dirname, '../temp_downloads/stream_cache.json');
 let cacheSaveTimer = null;
 
+// Song ID to Video ID map (for Deezer dz_..., etc.): songId -> videoId
+const songToVideoMap = new Map();
+
+function buildCachePayload() {
+  const now = Date.now();
+  const streams = [];
+  for (const [k, v] of streamCache.entries()) {
+    if (now - v.ts < STREAM_CACHE_TTL && v.data?.url && !isStreamUrlExpired(v.data.url)) {
+      streams.push([k, v]);
+    }
+  }
+  const songToVideo = Array.from(songToVideoMap.entries()).slice(-MAX_CACHE_ENTRIES);
+  return JSON.stringify({ streams, songToVideo });
+}
+
+function saveStreamCacheSync() {
+  try {
+    const dir = path.dirname(CACHE_FILE);
+    if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(CACHE_FILE, buildCachePayload());
+  } catch (_) {}
+}
+
 function scheduleCacheSave() {
   if (cacheSaveTimer) return;
   cacheSaveTimer = setTimeout(() => {
@@ -18,31 +41,29 @@ function scheduleCacheSave() {
     try {
       const dir = path.dirname(CACHE_FILE);
       if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
-      const now = Date.now();
-      const entries = [];
-      for (const [k, v] of streamCache.entries()) {
-        if (now - v.ts < STREAM_CACHE_TTL && v.data?.url && !isStreamUrlExpired(v.data.url)) {
-          entries.push([k, v]);
-        }
-      }
-      fs.writeFile(CACHE_FILE, JSON.stringify(entries), () => {});
+      fs.writeFile(CACHE_FILE, buildCachePayload(), () => {});
     } catch (_) {}
-  }, 10000);
+  }, 5000);
 }
 
 function loadStreamCacheFromDisk() {
   try {
     if (!fs.existsSync(CACHE_FILE)) return;
     const raw = fs.readFileSync(CACHE_FILE, 'utf8');
-    const entries = JSON.parse(raw);
-    if (!Array.isArray(entries)) return;
+    const parsed = JSON.parse(raw);
+    const entries = Array.isArray(parsed) ? parsed : (Array.isArray(parsed?.streams) ? parsed.streams : []);
     const now = Date.now();
     for (const [k, v] of entries) {
       if (v && now - v.ts < STREAM_CACHE_TTL && v.data?.url && !isStreamUrlExpired(v.data.url)) {
         streamCache.set(k, v);
       }
     }
-    console.log(`[StreamCache] Loaded ${streamCache.size} warm streams from disk`);
+    if (Array.isArray(parsed?.songToVideo)) {
+      for (const [sid, vid] of parsed.songToVideo) {
+        if (sid && vid) songToVideoMap.set(sid, vid);
+      }
+    }
+    console.log(`[StreamCache] Loaded ${streamCache.size} warm streams and ${songToVideoMap.size} ID mappings from disk`);
   } catch (_) {}
 }
 
@@ -66,9 +87,6 @@ function isStreamUrlExpired(url) {
   } catch (_) {}
   return false;
 }
-
-// Song ID to Video ID map (for Deezer dz_..., etc.): songId -> videoId
-const songToVideoMap = new Map();
 
 // In-flight deduplication: key -> Promise
 const inFlight = new Map();
@@ -229,10 +247,135 @@ async function resolveVideoId(songId, title, artist) {
   return '';
 }
 
+const VENV_PYTHON = path.resolve(__dirname, '../.venv311/bin/python');
+const WORKER_SCRIPT = path.resolve(__dirname, '../scripts/yt_stream_worker.py');
+const HAS_PERSISTENT_WORKER = fs.existsSync(VENV_PYTHON) && fs.existsSync(WORKER_SCRIPT);
+const WORKER_POOL_SIZE = 2;
+
+class YtWorkerPool {
+  constructor(size) {
+    this.size = size;
+    this.workers = [];
+    this.queue = [];
+    this.reqSeq = 0;
+    this.shuttingDown = false;
+    if (HAS_PERSISTENT_WORKER) {
+      for (let i = 0; i < size; i++) this._spawnWorker();
+    }
+  }
+
+  _spawnWorker() {
+    if (this.shuttingDown) return null;
+    const proc = spawn(VENV_PYTHON, ['-u', WORKER_SCRIPT], { stdio: ['pipe', 'pipe', 'pipe'] });
+    const worker = { proc, busy: false, pending: null, buffer: '' };
+
+    proc.stdout.on('data', (chunk) => {
+      worker.buffer += chunk.toString('utf8');
+      let nl;
+      while ((nl = worker.buffer.indexOf('\n')) !== -1) {
+        const line = worker.buffer.slice(0, nl).trim();
+        worker.buffer = worker.buffer.slice(nl + 1);
+        if (!line || !worker.pending) continue;
+        try {
+          const msg = JSON.parse(line);
+          if (msg.id === worker.pending.id) {
+            const p = worker.pending;
+            worker.pending = null;
+            worker.busy = false;
+            clearTimeout(p.timer);
+            if (msg.ok && msg.data?.url) {
+              p.resolve(msg.data);
+            } else {
+              p.reject(new Error(msg.error || 'Worker extraction failed'));
+            }
+            this._drain();
+          }
+        } catch (err) {
+          // Ignore malformed stdout line
+        }
+      }
+    });
+
+    proc.on('exit', () => {
+      const idx = this.workers.indexOf(worker);
+      if (idx !== -1) this.workers.splice(idx, 1);
+      if (worker.pending) {
+        const p = worker.pending;
+        worker.pending = null;
+        clearTimeout(p.timer);
+        p.reject(new Error('Worker exited unexpectedly'));
+      }
+      if (!this.shuttingDown) {
+        setTimeout(() => this._spawnWorker(), 500);
+      }
+    });
+
+    this.workers.push(worker);
+    return worker;
+  }
+
+  _drain() {
+    while (this.queue.length > 0) {
+      const idle = this.workers.find((w) => !w.busy);
+      if (!idle) break;
+      const job = this.queue.shift();
+      this._dispatch(idle, job);
+    }
+  }
+
+  _dispatch(worker, job) {
+    worker.busy = true;
+    const id = ++this.reqSeq;
+    const timer = setTimeout(() => {
+      if (worker.pending && worker.pending.id === id) {
+        worker.pending = null;
+        worker.busy = false;
+        try { worker.proc.kill('SIGKILL'); } catch (_) {}
+        job.reject(new Error('Persistent worker timed out (10s)'));
+        this._drain();
+      }
+    }, 10000);
+
+    worker.pending = { id, resolve: job.resolve, reject: job.reject, timer };
+    worker.proc.stdin.write(JSON.stringify({ id, videoId: job.videoId }) + '\n');
+  }
+
+  extract(videoId) {
+    if (!HAS_PERSISTENT_WORKER) {
+      return Promise.reject(new Error('Persistent worker unavailable'));
+    }
+    return new Promise((resolve, reject) => {
+      const job = { videoId, resolve, reject };
+      const idle = this.workers.find((w) => !w.busy);
+      if (idle) {
+        this._dispatch(idle, job);
+      } else {
+        this.queue.push(job);
+      }
+    });
+  }
+
+  shutdown() {
+    this.shuttingDown = true;
+    for (const w of this.workers) {
+      try { w.proc.kill('SIGTERM'); } catch (_) {}
+    }
+  }
+}
+
+const workerPool = new YtWorkerPool(WORKER_POOL_SIZE);
+
 /**
- * Extract audio stream info via yt-dlp (fastest reliable path with cookies + deno solver)
+ * Extract audio stream info via persistent Python worker pool, with CLI fallback
  */
 async function extractFastOrYtDlp(videoId) {
+  if (HAS_PERSISTENT_WORKER) {
+    try {
+      return await workerPool.extract(videoId);
+    } catch (err) {
+      console.warn(`[StreamWorker] Fallback to CLI for ${videoId}: ${err.message}`);
+    }
+  }
   return extractStreamInfo(videoId);
 }
 
@@ -404,45 +547,95 @@ router.get('/resolve', async (req, res) => {
 });
 
 /**
+ * Background pre-warm helper for internal routes (history, favorites, startup) and /prewarm
+ */
+async function prewarmTracks(tracks) {
+  if (!Array.isArray(tracks) || tracks.length === 0) return;
+
+  const queue = [];
+  const seen = new Set();
+  for (const item of tracks) {
+    const rawId = typeof item === 'string' ? item : item?.id;
+    const title = typeof item === 'object' ? item?.title : '';
+    const artist = typeof item === 'object' ? item?.artist : '';
+    if (!rawId && !title) continue;
+    const key = rawId ? cleanVideoId(rawId) : `${title}_${artist || ''}`.toLowerCase();
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+
+    const c = streamCache.get(key);
+    if (c && Date.now() - c.ts < STREAM_CACHE_TTL && !isStreamUrlExpired(c.data?.url)) continue;
+    if (inFlight.has(key)) continue;
+    queue.push({ key, rawId, title, artist });
+  }
+
+  if (queue.length === 0) return;
+
+  const workers = Array.from({ length: Math.min(WORKER_POOL_SIZE, queue.length) }, async () => {
+    while (queue.length > 0) {
+      const item = queue.shift();
+      if (!item || inFlight.has(item.key)) continue;
+      const p = (async () => {
+        let vid = cleanVideoId(item.rawId);
+        if (!/^[a-zA-Z0-9_-]{11}$/.test(vid)) {
+          vid = await resolveVideoId(item.rawId || item.key, item.title, item.artist);
+        }
+        if (!vid || !/^[a-zA-Z0-9_-]{11}$/.test(vid)) return null;
+        const cachedVid = streamCache.get(vid);
+        if (cachedVid && Date.now() - cachedVid.ts < STREAM_CACHE_TTL && !isStreamUrlExpired(cachedVid.data?.url)) {
+          if (item.key !== vid) setStreamCache(item.key, cachedVid.data);
+          return cachedVid.data;
+        }
+        const info = await extractFastOrYtDlp(vid);
+        setStreamCache(vid, info);
+        if (item.key !== vid) setStreamCache(item.key, info);
+        return info;
+      })();
+      inFlight.set(item.key, p);
+      try {
+        await p;
+      } catch (_) {
+      } finally {
+        inFlight.delete(item.key);
+      }
+    }
+  });
+  await Promise.all(workers);
+}
+
+/**
  * POST /api/stream/prewarm
- * Fire-and-forget batch pre-warming of up to 8 video IDs in the background
+ * Returns already-cached streams immediately (200) and pre-warms missing ones in background
  */
 router.post('/prewarm', (req, res) => {
   const rawIds = Array.isArray(req.body?.ids) ? req.body.ids : [];
   const validIds = rawIds
     .map((id) => cleanVideoId(id))
     .filter((id) => /^[a-zA-Z0-9_-]{11}$/.test(id))
-    .slice(0, 8);
+    .slice(0, 12);
 
-  res.status(202).json({ success: true, queued: validIds.length });
+  const streams = {};
+  const missing = [];
 
-  if (validIds.length === 0) return;
+  for (const id of validIds) {
+    const c = streamCache.get(id);
+    if (c && Date.now() - c.ts < STREAM_CACHE_TTL && !isStreamUrlExpired(c.data?.url)) {
+      streams[id] = c.data;
+    } else {
+      missing.push(id);
+    }
+  }
 
-  // Process up to 2 concurrently in background so CPU/yt-dlp isn't overloaded
-  (async () => {
-    const queue = validIds.filter((id) => {
-      const c = streamCache.get(id);
-      return !c || Date.now() - c.ts >= STREAM_CACHE_TTL || isStreamUrlExpired(c.data?.url);
-    });
-    const workers = Array.from({ length: Math.min(3, queue.length) }, async () => {
-      while (queue.length > 0) {
-        const vid = queue.shift();
-        if (!vid || inFlight.has(vid)) continue;
-        try {
-          const p = extractFastOrYtDlp(vid).then((info) => {
-            setStreamCache(vid, info);
-            return info;
-          });
-          inFlight.set(vid, p);
-          await p;
-        } catch (_) {
-        } finally {
-          inFlight.delete(vid);
-        }
-      }
-    });
-    await Promise.all(workers);
-  })();
+  res.status(200).json({
+    success: true,
+    streams,
+    cached: Object.keys(streams).length,
+    queued: missing.length,
+  });
+
+  if (missing.length > 0) {
+    prewarmTracks(missing).catch(() => {});
+  }
 });
 
 /**
@@ -453,9 +646,23 @@ router.get('/health', (req, res) => {
     success: true,
     status: 'healthy',
     cachedCount: streamCache.size,
+    idMappingsCount: songToVideoMap.size,
     hasCookies: Boolean(cookiesPath),
+    persistentWorkers: HAS_PERSISTENT_WORKER ? workerPool.workers.length : 0,
     ytDlpPath: ytDlpPath,
   });
 });
+
+process.on('SIGTERM', () => {
+  saveStreamCacheSync();
+  workerPool.shutdown();
+});
+process.on('SIGINT', () => {
+  saveStreamCacheSync();
+  workerPool.shutdown();
+});
+
+router.prewarmTracks = prewarmTracks;
+router.saveStreamCacheSync = saveStreamCacheSync;
 
 module.exports = router;
