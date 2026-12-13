@@ -1,4 +1,4 @@
-name: Sync Upstream
+name: Sync Upstream & Auto-Release Groovy
 
 on:
   schedule:
@@ -7,6 +7,7 @@ on:
 
 permissions:
   contents: write
+  actions: write
 
 jobs:
   sync:
@@ -24,10 +25,136 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
       - name: Fetch and merge upstream
+        id: merge
         run: |
+          BEFORE=$(git rev-parse HEAD)
           git remote add upstream https://github.com/kushagrasinghx/BitChord.git
           git fetch upstream main
+          if git merge-base --is-ancestor upstream/main HEAD; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            echo "Already up to date with upstream/main."
+            exit 0
+          fi
           git merge -X ours upstream/main --no-edit
+          AFTER=$(git rev-parse HEAD)
+          if [ "$BEFORE" = "$AFTER" ]; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
 
-      - name: Push changes to fork
-        run: git push origin main
+      - name: Convert to Groovy identity & bump version
+        if: steps.merge.outputs.changed == 'true'
+        id: convert
+        run: |
+          python3 - <<'EOF'
+          import re
+          from pathlib import Path
+
+          import subprocess
+
+          # 1. Bump Groovy version in build.gradle.kts (always > latest v* tag)
+          root_gradle = Path("build.gradle.kts")
+          text = root_gradle.read_text(encoding="utf-8")
+
+          code_m = re.search(r'extra\["bitchordVersionCode"\]\s*=\s*(\d+)', text)
+          name_m = re.search(r'extra\["bitchordVersionName"\]\s*=\s*"([^"]+)"', text)
+          old_code = int(code_m.group(1)) if code_m else 210
+          old_name = name_m.group(1) if name_m else "3.0.0"
+
+          latest_tag = subprocess.check_output(
+              ["git", "tag", "-l", "v3.*", "--sort=-v:refname"], text=True
+          ).strip().splitlines()
+          base_ver = latest_tag[0].lstrip("v") if latest_tag else old_name
+
+          def parse_ver(v):
+              nums = [int(x) for x in re.findall(r"\d+", v)[:3]]
+              while len(nums) < 3:
+                  nums.append(0)
+              return nums
+
+          parts = max(parse_ver(old_name), parse_ver(base_ver))
+          if parts[0] < 3:
+              parts = [3, 0, 1]
+          else:
+              parts[2] += 1
+          new_name = f"{parts[0]}.{parts[1]}.{parts[2]}"
+          new_code = max(old_code + 1, 211)
+
+          text = re.sub(r'extra\["bitchordVersionCode"\]\s*=\s*\d+', f'extra["bitchordVersionCode"] = {new_code}', text)
+          text = re.sub(r'extra\["bitchordVersionName"\]\s*=\s*"[^"]+"', f'extra["bitchordVersionName"] = "{new_name}"', text)
+          text = re.sub(r'extra\["bitchordBetaSuffix"\]\s*=\s*"[^"]*"', 'extra["bitchordBetaSuffix"] = ""', text)
+          root_gradle.write_text(text, encoding="utf-8")
+
+          # 2. Enforce Groovy applicationId
+          app_gradle = Path("app/build.gradle.kts")
+          ag = app_gradle.read_text(encoding="utf-8")
+          ag = re.sub(r'applicationId\s*=\s*"[^"]+"', 'applicationId = "com.groovy.music"', ag)
+          app_gradle.write_text(ag, encoding="utf-8")
+
+          # 3. Enforce Groovy app_name
+          strings = Path("app/src/main/res/values/strings.xml")
+          st = strings.read_text(encoding="utf-8")
+          st = re.sub(r'<string name="app_name">[^<]+</string>', '<string name="app_name">Groovy</string>', st)
+          strings.write_text(st, encoding="utf-8")
+
+          # 4. Enforce black launcher background
+          bg = Path("app/src/main/res/drawable/ic_launcher_background.xml")
+          bg.write_text(
+              '<vector xmlns:android="http://schemas.android.com/apk/res/android"\n'
+              '    android:width="108dp"\n'
+              '    android:height="108dp"\n'
+              '    android:viewportWidth="1024"\n'
+              '    android:viewportHeight="1024">\n'
+              '    <path\n'
+              '        android:fillColor="#000000"\n'
+              '        android:pathData="M0,0h1024v1024h-1024z" />\n'
+              '</vector>\n',
+              encoding="utf-8",
+          )
+
+          # 5. Enforce Groovy OTA updater URL & TV dialog title
+          updater = Path("app/src/main/java/com/music/bitchord/data/AppUpdateChecker.kt")
+          up = updater.read_text(encoding="utf-8")
+          up = re.sub(
+              r'https://api\.github\.com/repos/[^/]+/[^/]+/releases/latest',
+              'https://api.github.com/repos/Danx016/Groovy/releases/latest',
+              up,
+          )
+          updater.write_text(up, encoding="utf-8")
+
+          tv_dlg = Path("tv/src/main/java/com/music/bitchord/ui/tv/dialogs/TvUpdateDialog.kt")
+          if tv_dlg.exists():
+              tv = tv_dlg.read_text(encoding="utf-8")
+              tv = re.sub(r'title = "(?:DXMusic|BitChord) \$\{update\.version\}', 'title = "Groovy ${update.version}', tv)
+              tv_dlg.write_text(tv, encoding="utf-8")
+
+          # 6. Enforce Desktop Electron Groovy branding
+          eb = Path("web/desktop/electron-builder.yml")
+          if eb.exists():
+              eb_text = eb.read_text(encoding="utf-8")
+              eb_text = re.sub(r'^appId:\s*.*$', 'appId: com.groovy.music', eb_text, flags=re.M)
+              eb_text = re.sub(r'^productName:\s*.*$', 'productName: Groovy', eb_text, flags=re.M)
+              eb_text = re.sub(r'^(\s*executableName:\s*).*$', r'\1groovy', eb_text, flags=re.M)
+              eb.write_text(eb_text, encoding="utf-8")
+
+          print(f"Converted to Groovy v{new_name} (code {new_code})")
+          EOF
+          NEW_VER=$(grep -E 'extra\["bitchordVersionName"\]' build.gradle.kts | sed -E 's/.*"([^"]+)".*/\1/')
+          echo "version=$NEW_VER" >> "$GITHUB_OUTPUT"
+
+      - name: Commit and push converted Groovy update
+        if: steps.merge.outputs.changed == 'true'
+        run: |
+          git add -A
+          if ! git diff --cached --quiet; then
+            git commit -m "chore(sync): merge upstream and bump Groovy v${{ steps.convert.outputs.version }}"
+          fi
+          git push origin main
+
+      - name: Trigger Android & Desktop Release builds
+        if: steps.merge.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.SYNC_TOKEN || github.token }}
+        run: |
+          gh workflow run android.yml --ref main
