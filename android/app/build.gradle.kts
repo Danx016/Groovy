@@ -17,7 +17,7 @@ if (keystorePropertiesFile.exists()) {
 
 android {
     namespace = "com.groovy.music"
-    compileSdk = flutter.compileSdkVersion
+    compileSdk = 37
     ndkVersion = flutter.ndkVersion
 
     compileOptions {
@@ -83,14 +83,14 @@ dependencies {
     implementation("androidx.collection:collection-ktx:1.4.5")
 
     // Native InnerTubeX + NewPipeExtractor stream resolution (replaces Chaquopy/yt-dlp)
-    implementation("com.github.MetrolistGroup.innertubex:innertubex:v0.7.0")
+    implementation("com.github.MetrolistGroup.innertubex:innertubex-android:v0.7.0")
     implementation("com.github.TeamNewPipe:NewPipeExtractor:v0.26.3")
     implementation("io.ktor:ktor-client-core:3.5.2")
     implementation("io.ktor:ktor-client-okhttp:3.5.2")
     implementation("io.ktor:ktor-client-content-negotiation:3.5.2")
     implementation("io.ktor:ktor-serialization-kotlinx-json:3.5.2")
     implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.11.0")
-    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.2")
+    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.11.0")
 }
 
 flutter {
