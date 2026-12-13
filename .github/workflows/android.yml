@@ -94,7 +94,7 @@ jobs:
         SUFFIX=$(grep -E 'extra\["bitchordBetaSuffix"\]' build.gradle.kts | sed -E 's/.*"([^"]*)".*/\1/')
         TAG="v${VERSION}${SUFFIX:+-$SUFFIX}"
         if gh release view "$TAG" >/dev/null 2>&1; then
-          echo "Release $TAG already exists — skipping."
+          gh release upload "$TAG" release-apks/*.apk --clobber
           exit 0
         fi
         mkdir -p release-apks
