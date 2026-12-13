@@ -15,6 +15,7 @@ import { installEngine, type RequestContext } from './dnr';
 import { releaseMemoryWhileHidden } from './memory';
 import { closeToTray, flushDesktopSettings, onSessionEnd, settingsNow, setUpTray } from './tray';
 import { setUpThumbar, type ThumbarController } from './thumbar';
+import { checkForDesktopUpdates } from './updater';
 import { ensureAppFolders } from './appPaths';
 import { revealDownload, saveDownload } from './downloads';
 import { configFlush, configGet, configSet } from './configStore';
@@ -377,6 +378,7 @@ app.whenReady().then(async () => {
 
   createMainWindow();
   app.on('activate', showMainWindow);
+  setTimeout(() => void checkForDesktopUpdates(() => mainWindow), 3000);
 });
 
 app.on('window-all-closed', () => {
