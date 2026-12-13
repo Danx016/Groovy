@@ -1,9 +1,0 @@
-Contact: https://github.com/Danx016/Groovy/issues
-Expires: 2027-01-05T23:59:59.000Z
-Preferred-Languages: en, es
-Policy: https://github.com/Danx016/Groovy/blob/main/LICENSE
-Acknowledgments: https://github.com/Danx016/Groovy/graphs/contributors
-
-# Groovy - Music Streaming & Subsonic Player
-# Security vulnerability reporting
-

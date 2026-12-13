@@ -1,82 +1,52 @@
-# Miscellaneous
-*.class
-*.log
-*.pyc
-*.swp
-.DS_Store
-.atom/
-.build/
-.buildlog/
-.history
-.svn/
-.swiftpm/
-migrate_working_dir/
-groovy-*-setup.exe
-Groovy-Setup*.exe
-*.exe
-*.zip
-*.msix
-.claude/
-/discord_sdk_temp
-# lib/services/analytics_service.dart
-node_modules/
-**/node_modules/
-.env
-test_server_config.json
-*cookies*.txt
-cookies-youtube.txt
+# Gradle
+.gradle/
+.vscode/
+/build/
+/app/build/
+build/
+gradle-app.setting
+!gradle-wrapper.jar
+!gradle-wrapper.properties
 
-# IntelliJ related
+# Local configuration file (SDK path, etc.)
+local.properties
+
+# Kotlin
+.kotlin/
+
+# Android Studio / IntelliJ
+.idea/
 *.iml
 *.ipr
 *.iws
-.idea/
+.navigation/
+captures/
+.externalNativeBuild/
+.cxx/
+*.hprof
 
-# The .vscode folder contains launch configuration and tasks you configure in
-# VS Code which you may wish to be included in version control, so this line
-# is commented out by default.
-#.vscode/
+# Log/OS files
+*.log
+.DS_Store
+Thumbs.db
 
-# Flutter/Dart/Pub related
-**/doc/api/
-**/ios/Flutter/.last_build_id
-.dart_tool/
-.flutter-plugins-dependencies
-.pub-cache/
-.pub/
-/build/
-/coverage/
-
-# Symbolication related
-app.*.symbols
-
-# Obfuscation related
-app.*.map.json
-
-# Android Studio will place build artifacts here
-/android/build/
-/android/app/build/
-/android/app/debug
-/android/app/profile
-/android/app/release
-
-# Signing credentials and certificates (global protection)
-**/key.properties
-key.properties
-*.keystore
-**/*.keystore
+# Release signing — never commit the key or its passwords
+keystore.properties
 *.jks
-**/*.jks
-*.pfx
-**/*.pfx
-*.p12
-**/*.p12
-*PASSWORD*
-*_PASSWORD*
-*BASE64*
-*_BASE64*
-*codesign*
-groovy_music_cache/
-cookies.txt
-*.tar.gz
-*_b64.txt
+*.keystore
+
+# Project scratch / debug artifacts
+.shots/
+.tmp_verify/
+.debug/
+
+# AI agent configuration
+AGENTS.md
+/output/
+
+# Built packages — release APKs/bundles are handed out, never committed
+*.apk
+*.aab
+
+# Claude Code session files (launch configs, worktrees)
+.claude/

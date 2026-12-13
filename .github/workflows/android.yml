@@ -1,0 +1,120 @@
+name: Android Release APK
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-prod-release:
+    runs-on: ubuntu-latest
+
+    steps:
+    - name: Checkout Repository
+      uses: actions/checkout@v4
+
+    - name: Set up JDK 17
+      uses: actions/setup-java@v4
+      with:
+        java-version: '17'
+        distribution: 'temurin'
+        cache: gradle
+
+    - name: Setup Secrets (Keystore & local.properties)
+      env:
+        KS_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 || secrets.KEYSTORE_BASE64 }}
+        KS_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD || secrets.KEYSTORE_PASSWORD }}
+        K_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS || secrets.KEY_ALIAS }}
+        K_PASS: ${{ secrets.ANDROID_KEY_PASSWORD || secrets.KEY_PASSWORD }}
+      run: |
+        : > local.properties
+        [ -n "${{ secrets.LASTFM_API_KEY }}" ] && echo "LASTFM_API_KEY=${{ secrets.LASTFM_API_KEY }}" >> local.properties || true
+        [ -n "${{ secrets.LASTFM_SECRET }}" ] && echo "LASTFM_SECRET=${{ secrets.LASTFM_SECRET }}" >> local.properties || true
+        [ -n "${{ secrets.LISTEN_TOGETHER_SERVER }}" ] && echo "LISTEN_TOGETHER_SERVER=${{ secrets.LISTEN_TOGETHER_SERVER }}" >> local.properties || true
+        [ -n "${{ secrets.ADDON_AUTH_SERVER }}" ] && echo "ADDON_AUTH_SERVER=${{ secrets.ADDON_AUTH_SERVER }}" >> local.properties || true
+
+        echo "$KS_B64" | tr -d '[:space:]' | base64 -d > bitchord-release.jks || true
+        echo "Decoded keystore bytes: $(wc -c < bitchord-release.jks)"
+        if [ ! -s bitchord-release.jks ]; then
+          echo "::error::ANDROID_KEYSTORE_BASE64 secret is empty or invalid base64 (got 0 bytes)."
+          exit 1
+        fi
+        if openssl pkcs12 -in bitchord-release.jks -nodes -passin "pass:$KS_PASS" -out /tmp/ks.pem 2>/dev/null; then
+          openssl pkcs12 -export -in /tmp/ks.pem -inkey /tmp/ks.pem -name "$K_ALIAS" \
+            -keypbe PBE-SHA1-3DES -certpbe PBE-SHA1-3DES -macalg sha1 \
+            -out bitchord-release-fixed.jks -passout "pass:$KS_PASS" && mv bitchord-release-fixed.jks bitchord-release.jks
+          rm -f /tmp/ks.pem
+        fi
+        keytool -list -keystore bitchord-release.jks -storepass "$KS_PASS" -alias "$K_ALIAS"
+        {
+          echo "storeFile=bitchord-release.jks"
+          echo "storePassword=$KS_PASS"
+          echo "keyAlias=$K_ALIAS"
+          echo "keyPassword=$K_PASS"
+        } > keystore.properties
+
+    - name: Grant execute permission for gradlew
+      run: chmod +x gradlew
+
+    - name: Build Signed Prod Release APK
+      run: ./gradlew assembleProdRelease
+
+    - name: Upload APK Artifact
+      uses: actions/upload-artifact@v4
+      with:
+        name: groovy-prod-release-signed
+        path: app/build/outputs/apk/prod/release/*.apk
+
+    # Built by the same assembleProdRelease, with the same key. The watch app
+    # only pairs with a phone app signed by the same key, so a prod watch APK
+    # for these phone builds can only come from here, never a local build.
+    - name: Upload Wear OS APK Artifact
+      uses: actions/upload-artifact@v4
+      with:
+        name: groovy-wear-prod-release-signed
+        path: wearos/build/outputs/apk/prod/release/*.apk
+
+    # The same assembleProdRelease builds the TV app too, with the same key, so
+    # release TV APKs come from this run instead of a local machine.
+    - name: Upload Android TV APK Artifact
+      uses: actions/upload-artifact@v4
+      with:
+        name: groovy-tv-prod-release-signed
+        path: tv/build/outputs/apk/prod/release/*.apk
+
+    - name: Publish GitHub Release (if new version)
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        VERSION=$(grep -E 'extra\["bitchordVersionName"\]' build.gradle.kts | sed -E 's/.*"([^"]+)".*/\1/')
+        SUFFIX=$(grep -E 'extra\["bitchordBetaSuffix"\]' build.gradle.kts | sed -E 's/.*"([^"]*)".*/\1/')
+        TAG="v${VERSION}${SUFFIX:+-$SUFFIX}"
+        if gh release view "$TAG" >/dev/null 2>&1; then
+          echo "Release $TAG already exists — skipping."
+          exit 0
+        fi
+        mkdir -p release-apks
+        for apk in app/build/outputs/apk/prod/release/*.apk; do
+          base=$(basename "$apk")
+          cp "$apk" "release-apks/Groovy-${TAG}-${base}"
+          if [ ! -f "release-apks/Groovy.apk" ]; then
+            cp "$apk" "release-apks/Groovy.apk"
+          fi
+        done
+        for apk in tv/build/outputs/apk/prod/release/*.apk; do
+          [ -f "$apk" ] || continue
+          base=$(basename "$apk")
+          cp "$apk" "release-apks/GroovyTV-${TAG}-${base}"
+        done
+        for apk in wearos/build/outputs/apk/prod/release/*.apk; do
+          [ -f "$apk" ] || continue
+          base=$(basename "$apk")
+          cp "$apk" "release-apks/GroovyWear-${TAG}-${base}"
+        done
+        gh release create "$TAG" release-apks/*.apk \
+          --title "Groovy $TAG" \
+          --generate-notes
