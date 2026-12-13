@@ -29,8 +29,7 @@ dependencies {
 }
 
 tasks.register<Jar>("fatJar") {
-    archiveBaseName.set("stream-resolver")
-    archiveClassifier.set("all")
+    archiveFileName.set("stream-resolver-all.jar")
     duplicatesStrategy = DuplicatesStrategy.EXCLUDE
     manifest {
         attributes["Main-Class"] = "com.groovy.resolver.MainKt"
