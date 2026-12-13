@@ -66,7 +66,7 @@ jobs:
     - name: Upload APK Artifact
       uses: actions/upload-artifact@v4
       with:
-        name: groovy-prod-release-signed
+        name: dxmusic-prod-release-signed
         path: app/build/outputs/apk/prod/release/*.apk
 
     # Built by the same assembleProdRelease, with the same key. The watch app
@@ -75,7 +75,7 @@ jobs:
     - name: Upload Wear OS APK Artifact
       uses: actions/upload-artifact@v4
       with:
-        name: groovy-wear-prod-release-signed
+        name: dxmusic-wear-prod-release-signed
         path: wearos/build/outputs/apk/prod/release/*.apk
 
     # The same assembleProdRelease builds the TV app too, with the same key, so
@@ -83,7 +83,7 @@ jobs:
     - name: Upload Android TV APK Artifact
       uses: actions/upload-artifact@v4
       with:
-        name: groovy-tv-prod-release-signed
+        name: dxmusic-tv-prod-release-signed
         path: tv/build/outputs/apk/prod/release/*.apk
 
     - name: Publish GitHub Release (if new version)
@@ -100,21 +100,22 @@ jobs:
         mkdir -p release-apks
         for apk in app/build/outputs/apk/prod/release/*.apk; do
           base=$(basename "$apk")
-          cp "$apk" "release-apks/Groovy-${TAG}-${base}"
-          if [ ! -f "release-apks/Groovy.apk" ]; then
-            cp "$apk" "release-apks/Groovy.apk"
+          if [[ "$base" == DXMusic-* ]]; then
+            cp "$apk" "release-apks/$base"
+          else
+            cp "$apk" "release-apks/DXMusic-${TAG}-${base}"
           fi
         done
         for apk in tv/build/outputs/apk/prod/release/*.apk; do
           [ -f "$apk" ] || continue
           base=$(basename "$apk")
-          cp "$apk" "release-apks/GroovyTV-${TAG}-${base}"
+          cp "$apk" "release-apks/DXMusicTV-${TAG}-${base}"
         done
         for apk in wearos/build/outputs/apk/prod/release/*.apk; do
           [ -f "$apk" ] || continue
           base=$(basename "$apk")
-          cp "$apk" "release-apks/GroovyWear-${TAG}-${base}"
+          cp "$apk" "release-apks/DXMusicWear-${TAG}-${base}"
         done
         gh release create "$TAG" release-apks/*.apk \
-          --title "Groovy $TAG" \
+          --title "DXMusic $TAG" \
           --generate-notes

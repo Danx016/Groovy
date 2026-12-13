@@ -92,11 +92,11 @@ jobs:
           ag = re.sub(r'applicationId\s*=\s*"[^"]+"', 'applicationId = "com.groovy.music"', ag)
           app_gradle.write_text(ag, encoding="utf-8")
 
-          # 3. Enforce Groovy app_name
-          strings = Path("app/src/main/res/values/strings.xml")
-          st = strings.read_text(encoding="utf-8")
-          st = re.sub(r'<string name="app_name">[^<]+</string>', '<string name="app_name">Groovy</string>', st)
-          strings.write_text(st, encoding="utf-8")
+          # 3. Keep DXMusic app_name across all locales
+          for strings in Path("app/src/main/res").glob("values*/strings.xml"):
+              st = strings.read_text(encoding="utf-8")
+              st = re.sub(r'<string name="app_name">[^<]+</string>', '<string name="app_name">DXMusic</string>', st)
+              strings.write_text(st, encoding="utf-8")
 
           # 4. Enforce black launcher background
           bg = Path("app/src/main/res/drawable/ic_launcher_background.xml")
@@ -126,16 +126,15 @@ jobs:
           tv_dlg = Path("tv/src/main/java/com/music/bitchord/ui/tv/dialogs/TvUpdateDialog.kt")
           if tv_dlg.exists():
               tv = tv_dlg.read_text(encoding="utf-8")
-              tv = re.sub(r'title = "(?:DXMusic|BitChord) \$\{update\.version\}', 'title = "Groovy ${update.version}', tv)
+              tv = re.sub(r'title = "(?:Groovy|BitChord) \$\{update\.version\}', 'title = "DXMusic ${update.version}', tv)
               tv_dlg.write_text(tv, encoding="utf-8")
 
-          # 6. Enforce Desktop Electron Groovy branding
+          # 6. Keep Desktop Electron DXMusic branding with com.groovy.music appId
           eb = Path("web/desktop/electron-builder.yml")
           if eb.exists():
               eb_text = eb.read_text(encoding="utf-8")
               eb_text = re.sub(r'^appId:\s*.*$', 'appId: com.groovy.music', eb_text, flags=re.M)
-              eb_text = re.sub(r'^productName:\s*.*$', 'productName: Groovy', eb_text, flags=re.M)
-              eb_text = re.sub(r'^(\s*executableName:\s*).*$', r'\1groovy', eb_text, flags=re.M)
+              eb_text = re.sub(r'^productName:\s*.*$', 'productName: DXMusic', eb_text, flags=re.M)
               eb.write_text(eb_text, encoding="utf-8")
 
           print(f"Converted to Groovy v{new_name} (code {new_code})")

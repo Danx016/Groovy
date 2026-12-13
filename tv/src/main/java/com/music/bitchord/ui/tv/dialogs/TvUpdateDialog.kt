@@ -55,7 +55,7 @@ fun TvUpdateDialog(update: AppUpdateChecker.UpdateInfo, onDismiss: () -> Unit) {
     val notes = remember(update.notes) { update.notes?.let(::plainNotes) }
 
     TvDialog(
-        title = "Groovy ${update.version} está disponible",
+        title = "DXMusic ${update.version} está disponible",
         message = when {
             update.apkUrl == null -> "Escanea el código con tu teléfono para descargar esta actualización desde GitHub."
             state is DownloadState.Ready -> "Descargado. Selecciona Instalar ahora para actualizar."

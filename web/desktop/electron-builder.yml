@@ -2,7 +2,7 @@
 # Intel) and Linux (AppImage and .deb). Built in CI by
 # .github/workflows/desktop.yml, one runner per OS.
 appId: com.groovy.music
-productName: Groovy
+productName: DXMusic
 copyright: Copyright © Kushagra Singh
 directories:
   output: release
@@ -42,7 +42,7 @@ mac:
 
 linux:
   # The package name (@bitchord/desktop) can't name a file; Linux programs are lowercase.
-  executableName: groovy
+  executableName: bitchord
   category: AudioVideo;Audio;Player
   maintainer: Kushagra Singh
   synopsis: Music player for YouTube Music
