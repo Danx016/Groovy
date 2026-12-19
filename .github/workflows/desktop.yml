@@ -87,7 +87,8 @@ jobs:
         run: |
           if [ -z "$TAG" ]; then
             VERSION=$(grep -E 'extra\["bitchordVersionName"\]' ../../build.gradle.kts | sed -E 's/.*"([^"]+)".*/\1/')
-            TAG="v${VERSION}"
+            SUFFIX=$(grep -E 'extra\["bitchordBetaSuffix"\]' ../../build.gradle.kts | sed -E 's/.*"([^"]*)".*/\1/')
+            TAG="v${VERSION}${SUFFIX:+-$SUFFIX}"
           fi
           version="${TAG#v}"
           case "$version" in
@@ -135,7 +136,8 @@ jobs:
           shopt -s nullglob
           if [ -z "$TAG" ]; then
             VERSION=$(grep -E 'extra\["bitchordVersionName"\]' ../../../build.gradle.kts | sed -E 's/.*"([^"]+)".*/\1/')
-            TAG="v${VERSION}"
+            SUFFIX=$(grep -E 'extra\["bitchordBetaSuffix"\]' ../../../build.gradle.kts | sed -E 's/.*"([^"]*)".*/\1/')
+            TAG="v${VERSION}${SUFFIX:+-$SUFFIX}"
           fi
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber *.exe *.dmg *.AppImage *.deb
