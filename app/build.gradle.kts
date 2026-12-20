@@ -144,7 +144,7 @@ android {
     productFlavors {
         create("dev") {
             dimension = "env"
-            applicationId = "com.dev.dxmusic"
+            applicationId = "com.groovy.music"
             resValue("string", "app_name", "BitChord Dev")
         }
         create("prod") {
