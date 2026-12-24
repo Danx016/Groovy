@@ -1030,6 +1030,11 @@ class PlaybackService : MediaLibraryService() {
             // the last thing that happens before the process goes idle.
             if (isPlaying) prefetchAround(exoPlayer) else cancelPrefetch()
             if (isPlaying) lookForBetterCopy(exoPlayer)
+            updateSmartBufferHold(exoPlayer)
+            // Buffering begins when the track actually plays, not when it is
+            // merely cued: a paused queue restored at boot should not spend
+            // data on a song nobody has started.
+            if (isPlaying) maybeStartSmartBuffer()
             savePlaybackState(exoPlayer)
             // Not strictly needed for the glyph — onPlayWhenReadyChanged has
             // already flipped that — but this is where hasNext/hasPrevious and
@@ -1144,6 +1149,11 @@ class PlaybackService : MediaLibraryService() {
                 mediaItem.mediaId == swappingMediaId
             ) {
                 swappingMediaId = null
+                // The track id is the same but the rendition under it is not:
+                // an upgrade, revert or fallback changed the playback URI and
+                // the stream. Restart the copy for the new one instead of
+                // leaving the old copy registered for a stream nothing reads.
+                maybeStartSmartBuffer()
                 return
             }
 
@@ -1209,8 +1219,25 @@ class PlaybackService : MediaLibraryService() {
             // The player this fired on, which is by definition the one the
             // session is currently pointed at.
             val exoPlayer = player ?: return
+            // A stall is the one moment the background copy must get out of
+            // the way; a resumed track is when it may continue.
+            updateSmartBufferHold(exoPlayer)
             if (state == Player.STATE_ENDED) {
                 SleepTimer.cancel()
+                // The queue ran dry: this track's smart-buffered copy is done.
+                // Cancel any in-flight copy and retire the current one; a
+                // reader still closing keeps its pin until it does so.
+                val endedId = smartBufferFor ?: exoPlayer.currentMediaItem?.mediaId
+                smartBufferJob?.cancel()
+                smartBufferJob = null
+                smartBufferFor = null
+                smartBufferUri = null
+                SmartTrackBuffer.setHolding(false)
+                endedId?.let { id ->
+                    SmartTrackBuffer.unmarkManifestTracked(id)
+                    manifestTracked.remove(id)
+                }
+                SmartTrackBuffer.forget(endedId)
                 // The queue ran dry, so no transition will ever close the last
                 // track out. Without this its history entry keeps whatever
                 // watchtime the 30-second sampler happened to have reported and
@@ -1455,6 +1482,9 @@ class PlaybackService : MediaLibraryService() {
         localBitrateCache.clear()
         measuredBitrateCache.clear()
         QualityUpgrade.forgetLastSession()
+        // Anything a previous service left is for the track it was playing,
+        // not for this one; see [SmartTrackBuffer.init].
+        SmartTrackBuffer.init(this)
 
         setMediaNotificationProvider(
             DefaultMediaNotificationProvider.Builder(this)
@@ -2194,6 +2224,12 @@ class PlaybackService : MediaLibraryService() {
 
                 override fun outgoingLeadMs(): Long = spareFilter.leadUs / 1000
 
+                override fun incomingEq(lowDb: Float, midDb: Float, highDb: Float) =
+                    activeFilter.setEq(lowDb, midDb, highDb)
+
+                override fun outgoingEq(lowDb: Float, midDb: Float, highDb: Float) =
+                    spareFilter.setEq(lowDb, midDb, highDb)
+
                 override fun incomingEcho(delaySeconds: Float, send: Float, dry: Float) =
                     activeFilter.setEcho(delaySeconds, send, dry)
 
@@ -2257,31 +2293,6 @@ class PlaybackService : MediaLibraryService() {
             loudnessGain = ::loudnessGainFor,
             onMixPositionJump = { wrapped -> (mediaSession?.player as? SessionPlayer)?.announceMixPosition(wrapped) },
         )
-
-    /**
-     * A track's synced lyrics for the loop mix, which lets a loop be vouched
-     * instrumental by when its lines are sung rather than by the vocal model.
-     * Only with synced lyrics switched on, and never for longer than
-     * [LOOP_MIX_LYRICS_TIMEOUT_MS]: the mask stands in for whatever doesn't come.
-     */
-    private suspend fun loopMixLyrics(item: MediaItem, durationMs: Long): List<LyricLine>? {
-        if (!AppSettings.syncedLyrics.value) return null
-        val song = item.toSong()
-        return kotlinx.coroutines.withTimeoutOrNull(LOOP_MIX_LYRICS_TIMEOUT_MS) {
-            // Only timed lines say when a loop is sung; the file's plain words can't.
-            song.localUri?.let { EmbeddedLyrics.forUri(this@PlaybackService, it) }
-                ?.takeIf(EmbeddedLyrics::isSynced)
-                ?: LyricsRepository.lyrics(
-                    videoId = song.videoId,
-                    title = song.title,
-                    artist = song.artist,
-                    durationMs = durationMs,
-                    album = song.albumName,
-                    sources = AppSettings.lyricsSources.value,
-                    order = AppSettings.lyricsSourceOrder.value,
-                )?.lines
-        }
-    }
 
     /**
      * Whether Like is offered for [item] — the player's own rule, so no surface
@@ -4396,6 +4407,8 @@ class PlaybackService : MediaLibraryService() {
         // The entry this track is read from now counts as played — the only
         // kind the Cached songs folder lists. See [AudioCache.Origin].
         mediaItem?.let { AudioCache.notePlayed(it.toSong(), it.localConfiguration?.uri) }
+        // Where the Santa cap's in-order playlist has got to, for its next tap.
+        ChristmasProgress.onTrackBecameCurrent(this, mediaItem)
         scheduleForeignCachePurge()
         mediaItem?.mediaId?.let { id ->
             resolveLocalBitrate(id, mediaItem)
@@ -4572,6 +4585,9 @@ class PlaybackService : MediaLibraryService() {
         // the sampler in [reportProgress].
         cancelStaleUpgradeJob()
         lookForBetterCopy(exoPlayer)
+        // Same funnel as every other per-track piece of background work, so a
+        // crossfade handoff or a version swap starts a buffer exactly once.
+        maybeStartSmartBuffer()
         // Covers crossfades too: a blended advance never reaches
         // onMediaItemTransition, and [adoptPlayer] calls this handler by hand.
         publishWidgetState()
@@ -5797,7 +5813,7 @@ class PlaybackService : MediaLibraryService() {
             // fetch Automix makes that neither of those two gates, and a
             // megabyte pulled for an analysis that will not run is a megabyte
             // taken off the connection the party is syncing over.
-            if (!ListenTogether.state.value.inParty) {
+            if (!ListenTogether.state.value.inParty && !StreamContainer.isManifest(stream.url)) {
                 launch(Dispatchers.IO) {
                     AudioCache.warmRange(Uri.parse(upgradedUri), 0, ANALYSIS_HEAD_BYTES)
                 }
@@ -8153,6 +8169,14 @@ class PlaybackService : MediaLibraryService() {
             AppSettings.spatialAudio.collect { applySpatialAudioEnabled() }
         }
         scope.launch {
+            // Turning the setting on starts a copy of what is playing now;
+            // turning it off cancels one being filled, and leaves a copy the
+            // player has already moved onto alone until the track ends.
+            AppSettings.smartTrackBuffering.collect { on ->
+                if (on) maybeStartSmartBuffer() else stopSmartBuffer()
+            }
+        }
+        scope.launch {
             AppSettings.loudnessNormalization.collect {
                 setupLoudness(player?.currentMediaItem?.mediaId)
             }
@@ -8445,6 +8469,8 @@ class PlaybackService : MediaLibraryService() {
                     discordRpc = null
 
                     if (token == null) return@collectLatest
+                    // The user agent asks the WebView provider the first time.
+                    withContext(Dispatchers.IO) { com.music.bitchord.data.discord.SuperProperties.userAgent }
                     discordRpc = DiscordRPC(this@PlaybackService, token)
                     // A presence that only appeared at the next track change
                     // would make turning the switch on look like it had done
@@ -8686,6 +8712,10 @@ class PlaybackService : MediaLibraryService() {
         serviceLyricsJob = null
         serviceLyrics = null
         cancelPrefetch()
+        smartBufferJob?.cancel()
+        smartBufferJob = null
+        smartBufferFor = null
+        smartBufferUri = null
         trackAnalyzer.release()
         loudnessRetryJob?.cancel()
         // The YouTube Music history entry for whatever was playing, closed out
@@ -8754,6 +8784,11 @@ class PlaybackService : MediaLibraryService() {
         // is not a reason to leave either behind.
         spare?.release()
         spare = null
+        // Every player has now closed its data sources (and released any
+        // handover reader pins), so retiring the copy directory cannot unlink
+        // a file anything is reading.
+        manifestTracked.clear()
+        SmartTrackBuffer.release()
         AudioOutputStatus.reset()
         NerdStats.forgetLastSession()
         localBitrateCache.clear()
@@ -8998,44 +9033,11 @@ class PlaybackService : MediaLibraryService() {
 
         override fun getPlaybackState() = if (cast.active) cast.playbackState else super.getPlaybackState()
 
-        // During a loop mix the song loops and follows the tempo ramp, so its
-        // playhead is the mix's own, not the player's: the seek bar, the
-        // lyrics and every controller read it here.
         override fun getCurrentPosition() =
-            if (cast.active) cast.positionMs else crossfade.loopPositionMs() ?: super.getCurrentPosition()
+            if (cast.active) cast.positionMs else super.getCurrentPosition()
 
         override fun getContentPosition() =
-            if (cast.active) cast.positionMs else crossfade.loopPositionMs() ?: super.getContentPosition()
-
-        private var lastMixPositionMs = C.TIME_UNSET
-
-        /**
-         * Re-anchors every controller on the loop mix's playhead. A wrap is a
-         * deliberate jump back, announced as one (the lyrics follow it); a
-         * re-anchor through the ramp is reported moving forward, so nothing
-         * reads it as a seek.
-         */
-        fun announceMixPosition(wrapped: Boolean) {
-            val now = currentPosition
-            val before = if (wrapped && lastMixPositionMs != C.TIME_UNSET) lastMixPositionMs else (now - 1).coerceAtLeast(0L)
-            lastMixPositionMs = now
-            fun info(position: Long) = Player.PositionInfo(
-                null,
-                currentMediaItemIndex,
-                currentMediaItem,
-                null,
-                currentPeriodIndex,
-                position,
-                position,
-                C.INDEX_UNSET,
-                C.INDEX_UNSET,
-            )
-            val old = info(before)
-            val new = info(now)
-            listeners.forEach { it.onPositionDiscontinuity(old, new, Player.DISCONTINUITY_REASON_INTERNAL) }
-            val events = Player.Events(FlagSet.Builder().add(Player.EVENT_POSITION_DISCONTINUITY).build())
-            listeners.forEach { it.onEvents(this, events) }
-        }
+            if (cast.active) cast.positionMs else super.getContentPosition()
 
         override fun getBufferedPosition() = if (cast.active) cast.positionMs else super.getBufferedPosition()
 
@@ -10603,9 +10605,6 @@ class PlaybackService : MediaLibraryService() {
         /** Shortest gap "skip silence" is allowed to touch. */
         const val MIN_SILENCE_US = 1_000_000L
 
-        /** How long the loop mix waits for a song's synced lyrics before planning on the vocal mask. */
-        const val LOOP_MIX_LYRICS_TIMEOUT_MS = 10_000L
-
         /** Past any song, so the byte ceiling is what stops loading. */
         const val FAR_BUFFER_MS = 15 * 60 * 1000
 
@@ -10761,6 +10760,10 @@ class PlaybackService : MediaLibraryService() {
 
         /** Loaded media bytes an audition needs before its buffered position is believed. */
         const val MIN_PROVEN_LOAD_BYTES = UPGRADE_HEADER_BYTES
+
+        /** The floor for a fully buffered short track: 32 kbps, below any real stream. */
+        const val MIN_SHORT_TRACK_BYTES_PER_SECOND = 4_000L
+        const val MIN_SHORT_TRACK_BYTES = 16L * 1024
 
         /**
          * Opening fetched after an upgrade so the track stays analysable. Four

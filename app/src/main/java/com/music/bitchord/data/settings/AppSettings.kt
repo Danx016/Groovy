@@ -290,7 +290,7 @@ object AppSettings {
      * still being analysed. Off by default: analysis costs a background
      * decode per track.
      *
-     * See [com.music.bitchord.playback.smart.TransitionPlanner].
+     * See [com.music.bitchord.playback.smart.MixPlanner].
      */
     val smartFadeEnabled = MutableStateFlow(false)
     private val _autoMixArtwork = MutableStateFlow(AutoMixArtworkPreferences())
@@ -299,7 +299,22 @@ object AppSettings {
 
     /** The CPU budget used by Beat This! and vocal analysis for Automix. */
     val automixPerformanceMode = MutableStateFlow(AutomixPerformanceMode.BALANCED)
+
+    /**
+     * Automix blends two songs in a row from the same album too. Off by
+     * default: an album runs gapless, the way it was mastered.
+     */
+    val automixSameAlbum = MutableStateFlow(false)
     val skipSilence = MutableStateFlow(false)
+
+    /**
+     * Copies the playing track into temporary storage while it streams, then
+     * plays the rest of it from there.
+     *
+     * Off by default: it spends storage and bandwidth beyond what streaming
+     * needs, so it is a choice rather than a change of behaviour.
+     */
+    val smartTrackBuffering = MutableStateFlow(SmartBufferingPreference.DEFAULT)
 
     /** Requested PCM representation at the Android AudioTrack boundary. */
     val outputPcmMode = MutableStateFlow(OutputPcmMode.PCM_16)
@@ -920,8 +935,8 @@ object AppSettings {
 
     /**
      * Automix's detailed line for stats for nerds: each song's analysis while
-     * it waits, then the planned mix (a loop mix's loops and tempo ramp, a
-     * blend's length and stretch, or why the pair isn't beatmatched). Published
+     * it waits, then the planned mix (its style, its length and stretch, and
+     * why the planner chose it). Published
      * by the crossfade controller; null while Automix is off.
      */
     val automixDetail = MutableStateFlow<String?>(null)
@@ -1061,12 +1076,14 @@ object AppSettings {
             miniPlayerTransition = prefs.getBoolean(KEY_AUTOMIX_MINI_ART_TRANSITION, false),
         )
         sleepTimerFadeOut.value = prefs.getBoolean(KEY_SLEEP_TIMER_FADE_OUT, true)
+        automixSameAlbum.value = prefs.getBoolean(KEY_AUTOMIX_SAME_ALBUM, false)
         automixPerformanceMode.value = runCatching {
             AutomixPerformanceMode.valueOf(
                 prefs.getString(KEY_AUTOMIX_PERFORMANCE_MODE, null) ?: AutomixPerformanceMode.BALANCED.name,
             )
         }.getOrDefault(AutomixPerformanceMode.BALANCED)
         skipSilence.value = prefs.getBoolean(KEY_SKIP_SILENCE, false)
+        smartTrackBuffering.value = SmartBufferingPreference.read(prefs)
         outputPcmMode.value = runCatching {
             OutputPcmMode.valueOf(
                 prefs.getString(KEY_OUTPUT_PCM_MODE, OutputPcmMode.PCM_16.name)
@@ -1220,6 +1237,7 @@ object AppSettings {
             webdavPassword.value,
         )
         pinnedPlaylists.value = readPinnedPlaylists()
+        dropDiscordLoginFromAndroidIdentity()
         discordToken.value = authStore.discordToken.orEmpty()
         discordUsername.value = prefs.getString(KEY_DISCORD_USERNAME, "").orEmpty()
         discordName.value = prefs.getString(KEY_DISCORD_NAME, "").orEmpty()
@@ -1425,6 +1443,11 @@ object AppSettings {
         prefs.edit().putBoolean(KEY_SLEEP_TIMER_FADE_OUT, value).apply()
     }
 
+    fun setAutomixSameAlbum(value: Boolean) {
+        automixSameAlbum.value = value
+        prefs.edit().putBoolean(KEY_AUTOMIX_SAME_ALBUM, value).apply()
+    }
+
     fun setAutomixPerformanceMode(value: AutomixPerformanceMode) {
         automixPerformanceMode.value = value
         prefs.edit().putString(KEY_AUTOMIX_PERFORMANCE_MODE, value.name).apply()
@@ -1433,6 +1456,17 @@ object AppSettings {
     fun setSkipSilence(value: Boolean) {
         skipSilence.value = value
         prefs.edit().putBoolean(KEY_SKIP_SILENCE, value).apply()
+    }
+
+    /**
+     * The change applies to the next track, not to the one playing: a buffer
+     * already being filled is cancelled in place, and a completed copy the
+     * player has moved onto is left alone until the queue advances. Neither is
+     * a reason to interrupt a track someone is listening to.
+     */
+    fun setSmartTrackBuffering(value: Boolean) {
+        smartTrackBuffering.value = value
+        SmartBufferingPreference.write(prefs, value)
     }
 
     fun setDolbyAtmos(value: Boolean) {
@@ -2292,6 +2326,32 @@ object AppSettings {
         return stored.split(",").filter { it.isNotBlank() }
     }
 
+    /**
+     * Signs out, once, a Discord login saved before the app identified as
+     * Discord's web client.
+     *
+     * Those builds presented the web login's token as Discord's Android app,
+     * and Discord revoked it at the first gateway connection. The saved token
+     * is therefore dead, but the screens still showed the account as
+     * connected, with no presence and nothing to say why. Dropping it shows
+     * the sign-in instead. The WebView's Discord login goes too, so signing in
+     * again starts clean rather than reading the revoked token back out of it.
+     */
+    private fun dropDiscordLoginFromAndroidIdentity() {
+        if (authStore.discordToken.isNullOrEmpty() || authStore.discordTokenHasWebIdentity) return
+        authStore.discordToken = null
+        prefs.edit()
+            .remove(KEY_DISCORD_USERNAME)
+            .remove(KEY_DISCORD_NAME)
+            .remove(KEY_DISCORD_AVATAR)
+            .apply()
+        // Posted: CookieManager loads the WebView provider, which is not
+        // worth holding up launch for.
+        android.os.Handler(android.os.Looper.getMainLooper()).post {
+            runCatching { com.music.bitchord.auth.clearDiscordWebSession() }
+        }
+    }
+
     /** Forgets the account: token and cached profile. */
     fun clearDiscordAccount() {
         setDiscordToken("")
@@ -2419,6 +2479,7 @@ object AppSettings {
     private const val KEY_AUTOMIX_ART_TRANSITION = "automix_art_transition"
     private const val KEY_AUTOMIX_MINI_ART_TRANSITION = "automix_mini_art_transition"
     private const val KEY_SLEEP_TIMER_FADE_OUT = "sleep_timer_fade_out"
+    private const val KEY_AUTOMIX_SAME_ALBUM = "automix_same_album"
     private const val KEY_AUTOMIX_PERFORMANCE_MODE = "automix_performance_mode"
     private const val KEY_SKIP_SILENCE = "skip_silence"
     private const val KEY_OUTPUT_PCM_MODE = "output_pcm_mode"
